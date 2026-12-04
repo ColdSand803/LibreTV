@@ -172,6 +172,32 @@ describe('VideoPrefetcher.ensure 幂等', () => {
     expect(m3u8Fetches).toHaveBeenCalledTimes(3);
     release();
   });
+
+  it('已命中的本地缓存分片不再发起重复网络下载', async () => {
+    // 构造支持 CacheStorage 的最小内存桩，预植入前 2 片缓存，验证预取器跳过已缓存分片
+    const store = new Map<string, Response>([
+      [buildSegmentCacheKey(segUrl(1)), new Response(new ArrayBuffer(512))],
+      [buildSegmentCacheKey(segUrl(2)), new Response(new ArrayBuffer(512))],
+    ]);
+    vi.stubGlobal('caches', {
+      open: async () => ({
+        match: async (k: string) => store.get(k)?.clone(),
+        put: async (k: string, r: Response) => {
+          store.set(k, r.clone());
+        },
+        delete: async (k: string) => store.delete(k),
+      }),
+    });
+
+    const { segUrls, release } = makePrefetcher();
+    const pf = new VideoPrefetcher();
+    pf.ensure({ m3u8Url: M3U8_URL, currentTime: 0, episodeKey: 's:v:hit', horizonSeconds: 15 });
+    await vi.waitFor(() => expect(pf.getStats().state).toBe('done'));
+    expect(segUrls).not.toContain(segUrl(1));
+    expect(segUrls).not.toContain(segUrl(2));
+    expect(segUrls).toContain(segUrl(3));
+    release();
+  });
 });
 
 describe('缓存 key 归一（代理形态根相对地址）', () => {

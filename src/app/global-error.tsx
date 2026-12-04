@@ -22,8 +22,8 @@ export default function GlobalError({
           alignItems: 'center',
           justifyContent: 'center',
           gap: 12,
-          background: '#0b101a',
-          color: '#c9d1d9',
+          background: '#141414',
+          color: '#e5e5e5',
           fontFamily: 'system-ui, sans-serif',
           textAlign: 'center',
           padding: 16,
@@ -35,9 +35,9 @@ export default function GlobalError({
           style={{
             padding: '6px 16px',
             borderRadius: 6,
-            border: '1px solid #2a3441',
-            background: '#151b26',
-            color: '#c9d1d9',
+            border: '1px solid #2d2d2d',
+            background: '#232323',
+            color: '#ffffff',
             cursor: 'pointer',
           }}
         >

@@ -20,7 +20,7 @@ import { LiveChannelList, type LiveChannelItem } from '@/components/live-channel
 import { LiveEpgPanel } from '@/components/live-epg-panel';
 import { Spinner } from '@/components/states';
 import { useAuth } from '@/components/auth';
-import { allLiveSources, useAppStore } from '@/lib/store';
+import { allLiveSources, hydrateLiveProbeResults, useAppStore } from '@/lib/store';
 import { cn } from '@/lib/utils';
 import { SmartImage } from '@/components/smart-image';
 
@@ -32,13 +32,22 @@ import { SmartImage } from '@/components/smart-image';
  */
 export default function LivePage() {
   return (
-    <Suspense>
+    <Suspense
+      fallback={
+        <div className="min-h-screen flex items-center justify-center">
+          <Spinner size="lg" />
+        </div>
+      }
+    >
       <LiveContent />
     </Suspense>
   );
 }
 
 function LiveContent() {
+  useEffect(() => {
+    void hydrateLiveProbeResults();
+  }, []);
   const searchParams = useSearchParams();
   const router = useRouter();
   // 精确订阅所需字段：任何其他 store 变化（如测活写回）不应触发本组件重渲染
@@ -58,6 +67,7 @@ function LiveContent() {
   /** 当前频道镜像：selectChannel 内读取最近一次播放的频道，用于记录"上一个频道" */
   const currentChannelRef = useRef<LiveChannelItem | undefined>(undefined);
   /** 上一个频道：退格键/按钮一键切回（电视遥控器 back 键习惯） */
+  const [lastChannel, setLastChannel] = useState<LiveChannelItem | null>(null);
   const lastChannelRef = useRef<LiveChannelItem | null>(null);
 
   // 仅聚合已启用的直播源（设置 → 直播源中的勾选状态）
@@ -124,7 +134,10 @@ function LiveContent() {
   const selectChannel = useCallback(
     (c: LiveChannelItem) => {
       const cur = currentChannelRef.current;
-      if (cur && cur.url !== c.url) lastChannelRef.current = cur;
+      if (cur && cur.url !== c.url) {
+        lastChannelRef.current = cur;
+        setLastChannel(cur);
+      }
       const sp = new URLSearchParams({ url: c.url, name: c.name });
       if (c.group) sp.set('group', c.group);
       if (c.tvgId) sp.set('tvgId', c.tvgId);
@@ -169,6 +182,7 @@ function LiveContent() {
     const prev = lastChannelRef.current;
     if (!prev) return;
     lastChannelRef.current = null;
+    setLastChannel(null);
     selectChannel(prev);
   }, [selectChannel]);
 
@@ -220,7 +234,7 @@ function LiveContent() {
   return (
     <div className="min-h-screen flex flex-col">
       <Header showSearch />
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-4">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 pt-28 md:pt-20 pb-4">
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-4">
           {/* 主栏：播放器 + 信息条 + 节目单 */}
           <div className="min-w-0">
@@ -279,12 +293,12 @@ function LiveContent() {
                   <button
                     className={cn(
                       'rounded-md p-2 transition-colors',
-                      lastChannelRef.current
+                      lastChannel
                         ? 'text-muted hover:text-accent hover:bg-hover'
                         : 'text-faint/40 cursor-default'
                     )}
                     aria-label="上一个频道"
-                    title={lastChannelRef.current ? `上一个频道：${lastChannelRef.current.name}（Backspace）` : '暂无上一个频道'}
+                    title={lastChannel ? `上一个频道：${lastChannel.name}（Backspace）` : '暂无上一个频道'}
                     onClick={backToPrevChannel}
                   >
                     <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">

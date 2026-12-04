@@ -1,7 +1,34 @@
 import { NextResponse } from 'next/server';
-import { SESSION_COOKIE, checkRateLimit, sessionFromCookieHeader, signSession, checkPassword, clearRateLimit, isPasswordConfigured } from '@/lib/auth';
+import {
+  SESSION_COOKIE,
+  checkRateLimit,
+  recordAuthFailure,
+  sessionFromCookieHeader,
+  signSession,
+  checkPassword,
+  clearRateLimit,
+  isPasswordConfigured,
+} from '@/lib/auth';
 
 export const runtime = 'nodejs';
+
+function resolveCookieSecure(req: Request): boolean {
+  if (process.env.COOKIE_SECURE === 'true') return true;
+  if (process.env.COOKIE_SECURE === 'false') return false;
+  return (req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() ?? 'http') === 'https';
+}
+
+function extractClientIp(req: Request): string {
+  // 默认取 x-real-ip 或反向代理追加在最右侧的跳点，防客户端伪造左侧 X-Forwarded-For 绕过限流
+  const xff = req.headers.get('x-forwarded-for');
+  if (xff) {
+    const hops = xff.split(',').map((s) => s.trim()).filter(Boolean);
+    if (hops.length > 0) {
+      return process.env.TRUST_FIRST_XFF === '1' ? hops[0] : hops[hops.length - 1];
+    }
+  }
+  return req.headers.get('x-real-ip')?.trim() || 'direct';
+}
 
 export async function POST(req: Request) {
   if (!isPasswordConfigured()) {
@@ -11,7 +38,7 @@ export async function POST(req: Request) {
     );
   }
 
-  const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || req.headers.get('x-real-ip') || 'unknown';
+  const ip = extractClientIp(req);
   if (!checkRateLimit(ip)) {
     return NextResponse.json(
       { success: false, error: '尝试次数过多，请 10 分钟后再试' },
@@ -28,19 +55,14 @@ export async function POST(req: Request) {
   }
 
   if (!checkPassword(password)) {
+    recordAuthFailure();
     return NextResponse.json({ success: false, error: '密码错误' }, { status: 401 });
   }
 
   clearRateLimit(ip);
   const { token, expiresAt } = signSession();
   const res = NextResponse.json({ success: true });
-  // Cookie Secure 策略：COOKIE_SECURE 环境变量显式覆盖；否则按 x-forwarded-proto 推导。
-  // 不能依赖 req.url——Next.js Route Handler 中它是内部转发地址，并非用户侧的原始协议。
-  const secure = process.env.COOKIE_SECURE === 'true'
-    ? true
-    : process.env.COOKIE_SECURE === 'false'
-      ? false
-      : (req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() ?? 'http') === 'https';
+  const secure = resolveCookieSecure(req);
   res.cookies.set(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: 'lax',
@@ -54,12 +76,21 @@ export async function POST(req: Request) {
 /** GET：查询当前会话状态 */
 export async function GET(req: Request) {
   const verified = sessionFromCookieHeader(req.headers.get('cookie'));
-  return NextResponse.json({ success: true, verified });
+  return NextResponse.json(
+    { success: true, verified },
+    { headers: { 'Cache-Control': 'private, no-store' } }
+  );
 }
 
 /** DELETE：登出 */
-export async function DELETE() {
+export async function DELETE(req: Request) {
   const res = NextResponse.json({ success: true });
-  res.cookies.set(SESSION_COOKIE, '', { httpOnly: true, maxAge: 0, path: '/' });
+  res.cookies.set(SESSION_COOKIE, '', {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: resolveCookieSecure(req),
+    maxAge: 0,
+    path: '/',
+  });
   return res;
 }

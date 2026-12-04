@@ -21,7 +21,14 @@ export function isPasswordConfigured(): boolean {
 }
 
 function getSecret(): string {
-  if (process.env.PROXY_SECRET) return process.env.PROXY_SECRET;
+  // 即便显式配置了 PROXY_SECRET，也必须混入当前 PASSWORD 摘要：
+  // 否则管理员在密码泄露后轮换 PASSWORD，攻击者持有的旧 90 天会话 Cookie 依然有效。
+  if (process.env.PROXY_SECRET) {
+    return crypto
+      .createHmac('sha256', process.env.PROXY_SECRET)
+      .update(getPassword() + ':libretv::session-salt')
+      .digest('hex');
+  }
   return crypto.createHash('sha256').update(getPassword() + ':libretv::session-salt').digest('hex');
 }
 
@@ -81,17 +88,38 @@ export function sessionFromCookieHeader(cookieHeader: string | null): boolean {
 const attemptMap = new Map<string, { count: number; resetAt: number }>();
 const MAX_ATTEMPTS = 10;
 const WINDOW_MS = 10 * 60 * 1000;
+/** 限制最大跟踪 IP 数，防伪造海量 X-Forwarded-For 导致 Map 无上限膨胀 OOM */
+const MAX_TRACKED_IPS = 5000;
+/** 全局失败总阀门：即使攻击者每次伪造不同 IP，单窗口内总密码试错次数仍受硬上限约束 */
+const MAX_GLOBAL_FAILURES = 200;
+let globalFailures = { count: 0, resetAt: 0 };
 
 export function checkRateLimit(ip: string): boolean {
   const now = Date.now();
+  if (now <= globalFailures.resetAt && globalFailures.count >= MAX_GLOBAL_FAILURES) {
+    return false;
+  }
   const entry = attemptMap.get(ip);
   if (!entry || now > entry.resetAt) {
+    if (!entry && attemptMap.size >= MAX_TRACKED_IPS) {
+      const oldestKey = attemptMap.keys().next().value;
+      if (oldestKey !== undefined) attemptMap.delete(oldestKey);
+    }
     attemptMap.set(ip, { count: 1, resetAt: now + WINDOW_MS });
     return true;
   }
   if (entry.count >= MAX_ATTEMPTS) return false;
   entry.count += 1;
   return true;
+}
+
+export function recordAuthFailure(): void {
+  const now = Date.now();
+  if (now > globalFailures.resetAt) {
+    globalFailures = { count: 1, resetAt: now + WINDOW_MS };
+  } else {
+    globalFailures.count += 1;
+  }
 }
 
 export function clearRateLimit(ip: string): void {

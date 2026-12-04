@@ -1,17 +1,20 @@
-'use client';
-
+import type { Metadata } from 'next';
 import { Header } from '@/components/header';
 import { SiteFooter } from '@/components/site-footer';
+
+export const metadata: Metadata = {
+  title: '关于',
+};
 
 export default function AboutPage() {
   return (
     <div className="min-h-screen flex flex-col">
       <Header />
-      <main className="flex-1 max-w-2xl w-full mx-auto px-4 py-10 space-y-8">
+      <main className="flex-1 max-w-2xl w-full mx-auto px-4 pt-28 md:pt-24 pb-10 space-y-8">
         <section>
-          <h1 className="text-xl font-bold text-content mb-3">关于 LibreTV</h1>
+          <h1 className="text-xl font-bold text-content mb-3">关于平台</h1>
           <p className="text-sm text-muted leading-relaxed">
-            LibreTV 是一个免费的在线视频搜索与观看平台。输入片名即可在多个点播源中聚合搜索，
+            本站是一个免费的在线视频搜索与观看平台。输入片名即可在多个点播源中聚合搜索，
             无需注册、无内嵌广告、不存储任何视频文件。所有播放内容均来自第三方公开接口。
           </p>
         </section>
@@ -24,6 +27,7 @@ export default function AboutPage() {
             <li><code className="text-accent">↑</code> / <code className="text-accent">↓</code> 音量调节</li>
             <li><code className="text-accent">F</code> 切换全屏</li>
             <li><code className="text-accent">Alt + ←/→</code> 上一集 / 下一集</li>
+            <li><code className="text-accent">Shift + I / O / S / E</code> 标记片头 / 片尾 / 中段跳过区间</li>
             <li>移动端长按视频可 3 倍速播放</li>
           </ul>
         </section>

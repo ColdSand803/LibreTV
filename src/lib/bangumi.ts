@@ -1,5 +1,5 @@
 import type { DoubanItem } from './types';
-import { fetchUpstream, getCache, setCache } from './fetch-utils';
+import { fetchUpstream, getCache, setCache, withSingleflight } from './fetch-utils';
 
 /**
  * Bangumi 每日放送（新番时间表）数据获取。
@@ -62,16 +62,18 @@ export async function fetchBangumiCalendar(): Promise<Record<number, DoubanItem[
   const cached = getCache<Record<number, DoubanItem[]>>(BANGUMI_API);
   if (cached) return cached;
 
-  const res = await fetchUpstream(BANGUMI_API, {
-    timeoutMs: 8000,
-    headers: { 'User-Agent': UA, Accept: 'application/json' },
+  return withSingleflight(`bangumi:${BANGUMI_API}`, async () => {
+    const res = await fetchUpstream(BANGUMI_API, {
+      timeoutMs: 8000,
+      headers: { 'User-Agent': UA, Accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`Bangumi 接口响应异常 (${res.status})`);
+
+    const raw = (await res.json()) as BangumiCalendarDay[];
+    const days = groupCalendarByWeekday(Array.isArray(raw) ? raw : []);
+    if (Object.keys(days).length === 0) throw new Error('Bangumi 放送表数据为空');
+
+    setCache(BANGUMI_API, days, CACHE_TTL);
+    return days;
   });
-  if (!res.ok) throw new Error(`Bangumi 接口响应异常 (${res.status})`);
-
-  const raw = (await res.json()) as BangumiCalendarDay[];
-  const days = groupCalendarByWeekday(Array.isArray(raw) ? raw : []);
-  if (Object.keys(days).length === 0) throw new Error('Bangumi 放送表数据为空');
-
-  setCache(BANGUMI_API, days, CACHE_TTL);
-  return days;
 }

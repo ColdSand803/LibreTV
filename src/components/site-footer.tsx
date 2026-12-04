@@ -85,25 +85,30 @@ function UpdateTip({ update }: { update: UpstreamUpdate | null }) {
   );
 }
 
-/** 全站统一页脚：仓库链接 + 版本号（悬停显示上游更新检测结果） */
+/** 全站统一页脚：品牌标识 + 仓库链接 + 版本号（悬停显示上游更新检测结果） */
 export function SiteFooter() {
   const { version } = useAuth();
   const upstreamUpdate = useUpstreamUpdate(version);
   return (
-    <footer className="border-t border-line py-4">
-      <p className="text-center text-xs text-faint">
-        <a
-          href="https://github.com/LibreSpark/LibreTV"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="group relative inline-block cursor-help hover:text-accent"
-        >
-          LibreTV{version ? ` v${version}` : ''}
-          {version && <UpdateTip update={upstreamUpdate} />}
-        </a>
-        {' · '}
-        AGPL-3.0 License
-      </p>
+    <footer className="border-t border-line bg-surface/60 py-6 text-xs text-faint">
+      <div className="max-w-7xl mx-auto px-4 sm:px-8 flex flex-col sm:flex-row justify-between items-center gap-3">
+        <div className="flex items-center gap-2.5">
+          <span className="text-[#E50914] font-black tracking-wider text-sm">LIBREFLIX</span>
+          <span>·</span>
+          <a
+            href="https://github.com/LibreSpark/LibreTV"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="group relative inline-block cursor-help hover:text-accent transition-colors"
+          >
+            基于 LibreTV{version ? ` v${version}` : ''}
+            {version && <UpdateTip update={upstreamUpdate} />}
+          </a>
+        </div>
+        <p className="text-center sm:text-right">
+          本站仅为视频检索工具，不存储任何视频文件 · AGPL-3.0 License
+        </p>
+      </div>
     </footer>
   );
 }

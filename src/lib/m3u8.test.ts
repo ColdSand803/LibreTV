@@ -47,6 +47,20 @@ describe('rewriteM3u8', () => {
     const input = 'https://a.ts';
     expect(rewriteM3u8(input, BASE, 6)).toBe(input);
   });
+
+  it('改写 #EXT-X-MEDIA 外挂音轨/字幕与 CRLF 行尾', () => {
+    const input = [
+      '#EXTM3U',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aac",NAME="中文",URI="audio/zh.m3u8"',
+      '#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=86000,URI="iframes.m3u8"',
+      'seg1.ts',
+    ].join('\r\n');
+    const out = rewriteM3u8(input, BASE);
+    expect(out).toContain('/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/live/audio/zh.m3u8'));
+    expect(out).toContain('/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/live/iframes.m3u8'));
+    expect(out).toContain('/api/proxy?url=' + encodeURIComponent('https://cdn.example.com/live/seg1.ts'));
+    expect(out).not.toContain('\r');
+  });
 });
 
 describe('isProxiedUri', () => {
@@ -98,12 +112,13 @@ describe('stripLeadAdGroup', () => {
     expect(stripLeadAdGroup(input)).toBe(input);
   });
 
-  it('段内 KEY/MAP 保留（正片可能复用解密配置）', () => {
+  it('段内 KEY/MAP 保留且无显式 IV 的 AES-128 自动顺延 EXT-X-MEDIA-SEQUENCE', () => {
     const lines = dyttLike(2).split('\n');
     lines.splice(2, 0, '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"', '#EXT-X-MAP:URI="init.mp4"');
     const out = stripLeadAdGroup(lines.join('\n'));
     expect(out).toContain('#EXT-X-KEY:METHOD=AES-128,URI="key.bin"');
     expect(out).toContain('#EXT-X-MAP:URI="init.mp4"');
+    expect(out).toContain('#EXT-X-MEDIA-SEQUENCE:2');
     expect(out).not.toContain('ad0.ts');
   });
 
@@ -289,5 +304,18 @@ describe('parseM3u8Playlist · 片头广告剔除', () => {
 
     const parsed = await parseM3u8Playlist('https://cdn.example.com/a.m3u8', 0, undefined, { stripLeadAd: false });
     expect(parsed.segments).toHaveLength(2);
+  });
+
+  it('METHOD=NONE 清空前序 AES-128 KEY 配置', async () => {
+    const lines = [
+      '#EXTM3U',
+      '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+      '#EXT-X-KEY:METHOD=NONE',
+      '#EXTINF:4,',
+      'clear.ts',
+    ];
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(lines.join('\n'), { status: 200 })));
+    const parsed = await parseM3u8Playlist('https://cdn.example.com/a.m3u8');
+    expect(parsed.aesConf).toBeUndefined();
   });
 });

@@ -17,15 +17,19 @@ const state = vi.hoisted(() => ({
   liveAllowed: true as boolean,
 }));
 
-vi.mock('@/lib/fetch-utils', () => ({
-  fetchUpstream: vi.fn(
-    async () =>
-      new Response(state.rawText ?? JSON.stringify(state.body), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-  ),
-}));
+vi.mock('@/lib/fetch-utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/fetch-utils')>();
+  return {
+    ...actual,
+    fetchUpstream: vi.fn(
+      async () =>
+        new Response(state.rawText ?? JSON.stringify(state.body), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+    ),
+  };
+});
 
 vi.mock('@/lib/ssrf', () => ({
   checkUpstreamAllowed: vi.fn(async () => ({ ok: true })),

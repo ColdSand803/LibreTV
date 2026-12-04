@@ -85,10 +85,15 @@ function emptyStats(format: SubscriptionParseStats['format']): SubscriptionParse
  * 这里在字符串外部剥离这些痕迹后再解析，字符串内的 `//`（如 https://）不受影响。
  */
 export function parseSubscriptionJson(text: string): unknown {
+  const clean = text.replace(/^\uFEFF/, '');
   try {
-    return JSON.parse(stripJsonArtifacts(text.replace(/^\uFEFF/, '')));
+    return JSON.parse(clean);
   } catch {
-    throw new Error('订阅内容不是合法的 JSON');
+    try {
+      return JSON.parse(stripJsonArtifacts(clean));
+    } catch {
+      throw new Error('订阅内容不是合法的 JSON');
+    }
   }
 }
 

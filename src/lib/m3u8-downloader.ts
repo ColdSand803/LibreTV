@@ -1,6 +1,14 @@
 import { isProxiedUri, PROXY_BASE } from './m3u8';
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
-import { StreamingTransmuxer } from './mp4-transmuxer';
+import type { StreamingTransmuxer } from './mp4-transmuxer';
+
+async function createTransmuxer(
+  target: DownloadJobOptions['target'],
+  durationSeconds?: number
+): Promise<StreamingTransmuxer> {
+  const { StreamingTransmuxer: Ctor } = await import('./mp4-transmuxer');
+  return new Ctor(target, { durationSeconds });
+}
 
 /**
  * 整集离线下载：
@@ -199,7 +207,7 @@ async function runStreamingJob(ctx: {
   const { parsed, format, aesKey, target, pause, signal, total, report } = ctx;
   // MP4 转封装同样是流式的：push 一片立刻产出 fMP4 片段写出，无需聚合整集
   const transmuxer =
-    format === 'MP4' ? new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration }) : undefined;
+    format === 'MP4' ? await createTransmuxer(target, parsed.totalDuration) : undefined;
   for (let i = 1; i <= total; i++) {
     if (signal.aborted) return;
     await pause.waitIfPaused();
@@ -272,11 +280,16 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   let parsed: ParsedPlaylist;
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (jobSignal.aborted) return;
     try {
-      parsed = await parseM3u8Playlist(playlistUrl, 0, undefined, { stripLeadAd: true });
+      parsed = await parseM3u8Playlist(playlistUrl, 0, undefined, {
+        stripLeadAd: true,
+        signal: jobSignal,
+      });
       lastErr = undefined;
       break;
     } catch (err) {
+      if (jobSignal.aborted) return;
       lastErr = err;
     }
   }
@@ -307,11 +320,15 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   // —— 并发下载分片（Cache Storage 断点） ——
   const cache = await caches.open(DL_CACHE_NAME);
   const chunkKey = (index: number) => dlChunkKey(taskId, index);
+  const prefix = `${DL_CHUNK_ORIGIN}/${encodeURIComponent(taskId)}/`;
+  // 一次性取出本任务已有缓存 key，替代原先 2*N 次串行 cache.match IPC 调用
+  const cachedUrls = new Set(
+    (await cache.keys()).map((r) => r.url).filter((u) => u.startsWith(prefix))
+  );
   let cursor = 0;
-  // 恢复：统计已有分片数作为起点
   let current = 0;
   for (let i = 1; i <= total; i++) {
-    if (await cache.match(new Request(chunkKey(i)))) current += 1;
+    if (cachedUrls.has(chunkKey(i))) current += 1;
   }
   report(current, total, 'downloading');
 
@@ -322,8 +339,8 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
       const index = ++cursor; // 1 基
       if (jobSignal.aborted) return;
       await pause.waitIfPaused();
-      const cached = await cache.match(new Request(chunkKey(index)));
-      if (cached) {
+      const keyUrl = chunkKey(index);
+      if (cachedUrls.has(keyUrl)) {
         // 已在恢复预统计里计入，不再累加——否则续传时进度重复计数超过 100%
         continue;
       }
@@ -331,9 +348,10 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
       if (!buffer) return;
       try {
         await cache.put(
-          new Request(chunkKey(index)),
-          new Response(buffer.slice(0), { headers: { 'Content-Type': 'video/mp2t' } })
+          new Request(keyUrl),
+          new Response(buffer, { headers: { 'Content-Type': 'video/mp2t' } })
         );
+        cachedUrls.add(keyUrl);
       } catch (err) {
         // 配额不足等存储层错误：浏览器原文（QuotaExceededError）用户看不懂
         throw new Error(
@@ -358,7 +376,7 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   if (format === 'MP4') {
     // 传入整集时长：mux.js 恒把 moov 时长写成 0xFFFFFFFF（timescale 90000
     // → 播放器显示 13:15:21），必须在写出 initSegment 前回填真实值
-    const transmuxer = new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration });
+    const transmuxer = await createTransmuxer(target, parsed.totalDuration);
     for (let i = 1; i <= total; i++) {
       if (jobSignal.aborted) return;
       await pause.waitIfPaused();

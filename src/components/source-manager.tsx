@@ -220,7 +220,14 @@ const VOD_FILTERS: { id: VodFilter; label: string }[] = [
 ];
 
 function VodSourcesPanel() {
-  const store = useAppStore();
+  const envSources = useAppStore((s) => s.envSources);
+  const customAPIs = useAppStore((s) => s.customAPIs);
+  const selectedKeys = useAppStore((s) => s.selectedKeys);
+  const sourceHealth = useAppStore((s) => s.sourceHealth);
+  const yellowFilter = useAppStore((s) => s.yellowFilter);
+  const setSelectedKeys = useAppStore((s) => s.setSelectedKeys);
+  const addCustomApi = useAppStore((s) => s.addCustomApi);
+  const updateCustomApi = useAppStore((s) => s.updateCustomApi);
   const { toast } = useToast();
   const [editing, setEditing] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -228,47 +235,50 @@ function VodSourcesPanel() {
   const { tests, runTest } = useSourceTests();
   const { progress, probe, cancel, isProbing } = useSourceProbe();
   const [failedKeys, setFailedKeys] = useState<string[]>([]);
-  const envKeys = useMemo(() => new Set(store.envSources.map((s) => s.key)), [store.envSources]);
-  const all = useMemo(() => [...store.envSources, ...store.customAPIs], [store.envSources, store.customAPIs]);
+  const envKeys = useMemo(() => new Set(envSources.map((s) => s.key)), [envSources]);
+  const selectedSet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
+  const all = useMemo(() => [...envSources, ...customAPIs], [envSources, customAPIs]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const healthSlice = { sourceHealth };
     return all.filter((s) => {
       const fromSub = s.key.startsWith('sub_');
       // 已启用 = 勾选中且当前未被自动停用（即真正在参与搜索的源）
-      if (filter === 'enabled' && !(store.selectedKeys.includes(s.key) && !isSourceDisabled(store, s.key))) return false;
-      if (filter === 'disabled' && !isSourceDisabled(store, s.key)) return false;
+      if (filter === 'enabled' && !(selectedSet.has(s.key) && !isSourceDisabled(healthSlice, s.key))) return false;
+      if (filter === 'disabled' && !isSourceDisabled(healthSlice, s.key)) return false;
       if (filter === 'sub' && !fromSub) return false;
       // 手动添加 = 既非订阅导入、也非部署者预置
       if (filter === 'manual' && (fromSub || envKeys.has(s.key))) return false;
       if (!q) return true;
       return s.name.toLowerCase().includes(q) || s.url.toLowerCase().includes(q);
     });
-  }, [all, query, filter, store, envKeys]);
+  }, [all, query, filter, selectedSet, sourceHealth, envKeys]);
 
   const visibleKeys = filtered.map((s) => s.key);
-  const allSelected = visibleKeys.length > 0 && visibleKeys.every((k) => store.selectedKeys.includes(k));
+  const allSelected = visibleKeys.length > 0 && visibleKeys.every((k) => selectedSet.has(k));
 
   const toggleAll = () => {
     if (allSelected) {
-      store.setSelectedKeys(store.selectedKeys.filter((k) => !visibleKeys.includes(k)));
+      const visibleSet = new Set(visibleKeys);
+      setSelectedKeys(selectedKeys.filter((k) => !visibleSet.has(k)));
       return;
     }
     // 成人过滤开启时成人源不可勾选，与行内复选框保持一致
-    const eligible = filtered.filter((s) => !(s.isAdult && store.yellowFilter)).map((s) => s.key);
+    const eligible = filtered.filter((s) => !(s.isAdult && yellowFilter)).map((s) => s.key);
     const skipped = filtered.length - eligible.length;
-    store.setSelectedKeys([...new Set([...store.selectedKeys, ...eligible])]);
+    setSelectedKeys([...new Set([...selectedKeys, ...eligible])]);
     if (skipped > 0) toast(`已启用 ${eligible.length} 个；${skipped} 个成人源因过滤开启被跳过`, 'info');
   };
 
   const disableFailed = (keysToDisable = failedKeys) => {
     if (keysToDisable.length === 0) return;
     const targetSet = new Set(keysToDisable);
-    const prevSelected = store.selectedKeys;
+    const prevSelected = useAppStore.getState().selectedKeys;
     const nextSelected = prevSelected.filter((k) => !targetSet.has(k));
     const disabledCount = prevSelected.length - nextSelected.length;
     if (disabledCount > 0) {
-      store.setSelectedKeys(nextSelected);
+      setSelectedKeys(nextSelected);
       toast(`已停用 ${disabledCount} 个失败源`, 'success');
     } else {
       toast('失败源已处于未启用状态', 'info');
@@ -298,19 +308,20 @@ function VodSourcesPanel() {
 
   /** 一键恢复被自动停用的源（仅「已停用」筛选下提供） */
   const restoreAll = () => {
-    const keys = filtered.filter((s) => isSourceDisabled(store, s.key)).map((s) => s.key);
+    const healthSlice = { sourceHealth };
+    const keys = filtered.filter((s) => isSourceDisabled(healthSlice, s.key)).map((s) => s.key);
     if (keys.length === 0) return;
     keys.forEach((k) => useAppStore.getState().clearSourceHealth(k));
     toast(`已恢复 ${keys.length} 个源`, 'success');
   };
 
-  const empty = store.envSources.length === 0 && store.customAPIs.length === 0;
+  const empty = envSources.length === 0 && customAPIs.length === 0;
 
   return (
     <section>
       <SectionTitle
         title="点播源"
-        hint={empty ? undefined : `共 ${all.length} 个 · 已启用 ${all.filter((s) => store.selectedKeys.includes(s.key)).length}`}
+        hint={empty ? undefined : `共 ${all.length} 个 · 已启用 ${all.filter((s) => selectedSet.has(s.key)).length}`}
         extra={
           <button className="btn-primary btn-sm" onClick={() => setEditing('__new__')}>
             <Icon name="plus" className="w-3.5 h-3.5" />
@@ -323,7 +334,7 @@ function VodSourcesPanel() {
         visible={editing === '__new__'}
         onCancel={() => setEditing(null)}
         onSubmit={(data) => {
-          store.addCustomApi(data);
+          addCustomApi(data);
           setEditing(null);
         }}
       />
@@ -376,7 +387,7 @@ function VodSourcesPanel() {
                   onClick={() => disableFailed()}
                   title="一键取消勾选所有测活失败的源"
                 >
-                  停用失败 ({failedKeys.filter((k) => store.selectedKeys.includes(k)).length})
+                  停用失败 ({failedKeys.filter((k) => selectedSet.has(k)).length})
                 </button>
               )}
               {filter === 'disabled' && (
@@ -417,7 +428,7 @@ function VodSourcesPanel() {
                   onEdit={setEditing}
                   onCancelEdit={() => setEditing(null)}
                   onUpdate={(data) => {
-                    store.updateCustomApi(source.key, data);
+                    updateCustomApi(source.key, data);
                     setEditing(null);
                   }}
                   testState={tests[source.key]}

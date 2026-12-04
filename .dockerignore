@@ -12,7 +12,17 @@ tsconfig.tsbuildinfo
 # 本地环境与日志
 .env
 .env*.local
+.env.example
 *.log
+
+# 测试、校验与编辑器配置（不参与生产镜像构建）
+**/*.test.ts
+**/*.test.tsx
+vitest.config.ts
+eslint.config.mjs
+.claude
+.cursor
+.vscode
 
 # 文档与编排文件（不参与镜像构建）
 Dockerfile

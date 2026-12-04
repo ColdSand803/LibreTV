@@ -99,7 +99,7 @@ db.version(3).stores({
 export const MAX_HISTORY = 100;
 export const MAX_SEARCH_HISTORY = 10;
 
-export async function upsertHistory(entry: Omit<HistoryEntry, 'id'>): Promise<void> {
+export async function upsertHistory(entry: Omit<HistoryEntry, 'id'> & { timestamp?: number }): Promise<void> {
   const id = `${entry.sourceKey}_${entry.vodId}`;
   const existing = await db.history.get(id);
   const merged: HistoryEntry = {
@@ -108,7 +108,7 @@ export async function upsertHistory(entry: Omit<HistoryEntry, 'id'>): Promise<vo
     id,
     playbackPosition: entry.playbackPosition > 10 ? entry.playbackPosition : existing?.playbackPosition ?? 0,
     duration: entry.duration || existing?.duration || 0,
-    timestamp: Date.now(),
+    timestamp: typeof entry.timestamp === 'number' && entry.timestamp > 0 ? entry.timestamp : Date.now(),
   };
   await db.history.put(merged);
   // 淘汰最旧记录
@@ -208,16 +208,23 @@ export async function clearLiveProbeResultsDb(): Promise<void> {
 
 // —— 配置导入导出（兼容旧版 LibreTV-Settings JSON 结构的导出格式） ——
 
+const VIDEO_CACHE_SETTINGS_KEY = 'libretv-video-cache-settings';
+const DOWNLOAD_SETTINGS_KEY = 'libretv-download-settings';
+
 export async function exportConfig(): Promise<string> {
   // 导出前 flush：把节流缓冲中的最新设置落盘，避免导出的是 800ms 前的旧快照
   flushPendingPersist();
   const history = await db.history.toArray();
   const settings = localStorage.getItem(PERSIST_KEY);
+  const videoCacheSettings = localStorage.getItem(VIDEO_CACHE_SETTINGS_KEY);
+  const downloadSettings = localStorage.getItem(DOWNLOAD_SETTINGS_KEY);
 
   const data: Record<string, unknown> = {
     viewingHistory: JSON.stringify(history),
   };
   if (settings) data[PERSIST_KEY] = settings;
+  if (videoCacheSettings) data[VIDEO_CACHE_SETTINGS_KEY] = videoCacheSettings;
+  if (downloadSettings) data[DOWNLOAD_SETTINGS_KEY] = downloadSettings;
 
   return JSON.stringify({
     name: 'LibreTV-Settings',
@@ -241,20 +248,36 @@ export async function importConfig(content: string): Promise<void> {
     flushPendingPersist();
     localStorage.setItem(PERSIST_KEY, data[PERSIST_KEY]);
   }
+  if (typeof data[VIDEO_CACHE_SETTINGS_KEY] === 'string') {
+    localStorage.setItem(VIDEO_CACHE_SETTINGS_KEY, data[VIDEO_CACHE_SETTINGS_KEY]);
+  }
+  if (typeof data[DOWNLOAD_SETTINGS_KEY] === 'string') {
+    localStorage.setItem(DOWNLOAD_SETTINGS_KEY, data[DOWNLOAD_SETTINGS_KEY]);
+  }
 
   if (typeof data['viewingHistory'] === 'string') {
-    // 兼容旧版历史结构（含全集 URL 列表），只迁移定位信息
-    const legacy = JSON.parse(data['viewingHistory']) as Record<string, unknown>[];
-    for (const item of legacy.slice(0, MAX_HISTORY)) {
-      const sourceKey = String(item.sourceCode || item.sourceName || '');
-      const vodId = String(item.vod_id || '');
+    // 同时兼容 v2 HistoryEntry（sourceKey / vodId / totalEpisodes）与旧版 v1 历史结构（sourceCode / vod_id / episodes）
+    const parsedHistory = JSON.parse(data['viewingHistory']) as Record<string, unknown>[];
+    if (!Array.isArray(parsedHistory)) return;
+    for (const item of parsedHistory.slice(0, MAX_HISTORY)) {
+      const sourceKey = String(item.sourceKey || item.sourceCode || item.sourceName || '');
+      const vodId = String(item.vodId || item.vod_id || '');
       const title = String(item.title || '未知视频');
       if (!sourceKey || !vodId) continue;
-      const totalEpisodes = Array.isArray(item.episodes) ? item.episodes.length : 0;
+      const totalEpisodes =
+        typeof item.totalEpisodes === 'number'
+          ? item.totalEpisodes
+          : Array.isArray(item.episodes)
+            ? item.episodes.length
+            : 0;
+      const pic = typeof item.pic === 'string' ? item.pic : typeof item.cover === 'string' ? item.cover : undefined;
+      const sourceUrl = typeof item.sourceUrl === 'string' ? item.sourceUrl : undefined;
       await upsertHistory({
         sourceKey,
+        sourceUrl,
         vodId,
         title,
+        pic,
         episodeIndex: typeof item.episodeIndex === 'number' ? item.episodeIndex : 0,
         totalEpisodes,
         playbackPosition: typeof item.playbackPosition === 'number' ? item.playbackPosition : 0,

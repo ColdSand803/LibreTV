@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
-import Hls, { type HlsConfig } from 'hls.js';
+import type HlsType from 'hls.js/light';
+import type { HlsConfig } from 'hls.js/light';
 import { Spinner } from './states';
 import { prefersTouchPointer } from '@/lib/touch-pointer';
 import { ART_DEFAULT_CONTROL_HIDE_MS, TOUCH_CONTROL_HIDE_MS } from '@/lib/control-hide';
@@ -54,9 +55,11 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
   const containerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const artRef = useRef<any>(null);
-  const hlsRef = useRef<Hls | null>(null);
+  const hlsRef = useRef<HlsType | null>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const mpegtsRef = useRef<any>(null);
+  const propsRef = useRef({ title, onPrevChannel, onNextChannel });
+  propsRef.current = { title, onPrevChannel, onNextChannel };
   const [error, setError] = useState('');
   const [hint, setHint] = useState('');
   const [loading, setLoading] = useState(true);
@@ -97,12 +100,19 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
     let destroyed = false;
     /** 原生播放注册的 error 监听清理函数（切台/销毁时调用） */
     let nativeCleanup: (() => void) | null = null;
+    let hlsRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
     const cleanupEngines = () => {
+      if (hlsRetryTimer) {
+        clearTimeout(hlsRetryTimer);
+        hlsRetryTimer = null;
+      }
       hlsRef.current?.destroy();
       hlsRef.current = null;
       if (mpegtsRef.current) {
         try { mpegtsRef.current.pause(); } catch { /* 忽略 */ }
+        try { mpegtsRef.current.unload(); } catch { /* 忽略 */ }
+        try { mpegtsRef.current.detachMediaElement(); } catch { /* 忽略 */ }
         try { mpegtsRef.current.destroy(); } catch { /* 忽略 */ }
         mpegtsRef.current = null;
       }
@@ -142,9 +152,25 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       video.play().catch(() => {});
     };
 
-    /** HLS 直播参数：小缓冲、快速追帧；与点播（大缓冲、进度恢复）刻意区分 */
-    const setupHls = (video: HTMLVideoElement, mediaUrl: string, stage: 'direct' | 'proxy') => {
+    /** HLS 直播参数：按需动态加载 hls.js/light（FLV/MP4 直播台不再下载 hls.js） */
+    const setupHls = async (video: HTMLVideoElement, mediaUrl: string, stage: 'direct' | 'proxy') => {
       cleanupEngines();
+      let Hls: typeof HlsType;
+      try {
+        Hls = (await import('hls.js/light')).default;
+      } catch {
+        setError('HLS 播放模块加载失败，请检查网络后重试');
+        return;
+      }
+      if (disposed || destroyed) return;
+      if (!Hls.isSupported()) {
+        if (video.canPlayType('application/vnd.apple.mpegurl')) {
+          setupNative(video, mediaUrl, stage === 'direct');
+          return;
+        }
+        setError('当前浏览器不支持 HLS 直播播放');
+        return;
+      }
       let liveNetRetryCount = 0;
       let mediaRecoverCount = 0;
       const hlsConfig: Partial<HlsConfig> = {
@@ -165,7 +191,6 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       hls.loadSource(mediaUrl);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, (_evt, manifestData) => {
-        // H.265 检测：大量国内 IPTV 源为 HEVC 编码，Chromium 内核通常无法软解
         const videoCodecs = (manifestData.levels || []).map((l) => l.videoCodec || '').join(',');
         if (/hvc1|hev1|hevc/i.test(videoCodecs)) {
           const support = video.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"');
@@ -175,12 +200,15 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
         }
         video.play().catch(() => {});
       });
+      hls.on(Hls.Events.FRAG_LOADED, () => {
+        liveNetRetryCount = 0;
+        mediaRecoverCount = 0;
+      });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (disposed || destroyed) return;
         const httpCode = data.response?.code;
         const codeHint = httpCode ? `（HTTP ${httpCode}）` : '';
         if (!data.fatal) return;
-        // 媒体错误：起播前后统一尝试恢复，次数受限防止无限 recover 循环
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           if (mediaRecoverCount < 2) {
             mediaRecoverCount++;
@@ -197,23 +225,25 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
             (data.details === 'manifestLoadError' || data.type === Hls.ErrorTypes.NETWORK_ERROR)
           ) {
             showHint('直连失败，改用代理重试...');
-            // 直播 manifest 重写需要本站前缀，交给代理通道
-            setupHls(video, proxyUrl(url), 'proxy');
+            void setupHls(video, proxyUrl(url), 'proxy');
             return;
           }
-          // HLS 直连与代理均失败：可能是"无 .m3u8 后缀但内容是 MP4"的源，回退原生播放
           showHint('HLS 解析失败，尝试原生播放...');
           setupNative(video, url, true, `直播流加载失败${codeHint}，可能该频道已失效，请尝试其他频道`);
           return;
         }
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          // 播放中网络抖动：尝试恢复拉流；连续失败达到阈值则报错退出
           liveNetRetryCount++;
           if (liveNetRetryCount > 5) {
             setError(`直播流中断${codeHint}，该源可能已失效，请尝试其他频道`);
             return;
           }
-          hls.startLoad();
+          const delayMs = Math.min(8000, 1000 * 2 ** (liveNetRetryCount - 1));
+          showHint(`网络波动，正在重连（${liveNetRetryCount}/5）...`);
+          if (hlsRetryTimer) clearTimeout(hlsRetryTimer);
+          hlsRetryTimer = setTimeout(() => {
+            if (!disposed && !destroyed) hls.startLoad();
+          }, delayMs);
         }
       });
     };
@@ -272,24 +302,24 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
     const controls: any[] = [];
     const channelBtnSvg = (path: string) =>
       `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:18px;height:18px"><path d="${path}"/></svg>`;
-    if (onPrevChannel) {
+    if (propsRef.current.onPrevChannel) {
       controls.push({
         name: 'prev-channel',
         position: 'left',
         index: 0,
         html: channelBtnSvg('M11 19l-7-7 7-7m8 14l-7-7 7-7'),
         tooltip: '上一台',
-        click: () => onPrevChannel(),
+        click: () => propsRef.current.onPrevChannel?.(),
       });
     }
-    if (onNextChannel) {
+    if (propsRef.current.onNextChannel) {
       controls.push({
         name: 'next-channel',
         position: 'left',
         index: 1,
         html: channelBtnSvg('M13 5l7 7-7 7M5 5l7 7-7 7'),
         tooltip: '下一台',
-        click: () => onNextChannel(),
+        click: () => propsRef.current.onNextChannel?.(),
       });
     }
     // 触屏没有 hover，原生 3 秒自动隐藏会让直播控制栏（上一台/下一台）点不到
@@ -318,13 +348,13 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       backdrop: true,
       playsInline: true,
       airplay: true,
-      theme: '#2563eb',
+      theme: '#E50914',
       controls,
       lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
       moreVideoAttr: { playsInline: true },
       customType: {
         m3u8: (video: HTMLVideoElement) => {
-          setupHls(video, url, 'direct');
+          void setupHls(video, url, 'direct');
         },
         flv: (video: HTMLVideoElement) => {
           void setupFlv(video, url, true);
@@ -338,7 +368,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
     art.on('video:loadedmetadata', () => {
       try {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (art as any).title = title;
+        (art as any).title = propsRef.current.title;
       } catch { /* 忽略 */ }
     });
     art.on('video:playing', () => {
@@ -377,8 +407,7 @@ export function LivePlayer({ url, title, onPrevChannel, onNextChannel }: LivePla
       if (touchPointer) Artplayer.CONTROL_HIDE_TIME = ART_DEFAULT_CONTROL_HIDE_MS;
       destroyed = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [url, retryNonce, onPrevChannel, onNextChannel]);
+  }, [url, retryNonce]);
 
   return (
     <div className="relative w-full h-full">

@@ -44,9 +44,9 @@ export function rewriteM3u8(
   prefix: string = PROXY_BASE
 ): string {
   if (depth > 5) return content;
-  const lines = content.split('\n');
+  const lines = content.split(/\r?\n/);
   const out = lines.map((line) => {
-    if (line.startsWith('#EXT-X-KEY') || line.startsWith('#EXT-X-MAP')) {
+    if (line.startsWith('#EXT-X-')) {
       return line.replace(/(URI=")([^"]+)(")/g, (m, p1: string, uri: string, p2: string) => {
         if (isProxiedUri(uri)) return m;
         return p1 + prefix + encodeURIComponent(makeAbsolute(uri, baseUrl)) + p2;
@@ -138,6 +138,27 @@ export function stripLeadAdGroup(m3u8Content: string): string {
     const t = l.trim();
     return t.startsWith('#EXT-X-KEY') || t.startsWith('#EXT-X-MAP');
   });
+
+  // 隐式 IV 对齐：AES-128 且未声明显式 IV= 时，解密 IV = EXT-X-MEDIA-SEQUENCE + 分片下标。
+  // 剔除片头 count 个广告分片后必须把 MEDIA-SEQUENCE 同步顺延 count，否则正片解密 IV 会错位花屏。
+  const hasImplicitAesIv = kept.some((l) => {
+    const t = l.trim();
+    return t.startsWith('#EXT-X-KEY:') && /METHOD=AES-128\b/i.test(t) && !/\bIV=0[xX]/i.test(t);
+  });
+  let seqUpdated = false;
+  for (let i = 0; i < kept.length; i++) {
+    const m = kept[i].trim().match(/^#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+    if (m) {
+      kept[i] = `#EXT-X-MEDIA-SEQUENCE:${(parseInt(m[1], 10) || 0) + count}`;
+      seqUpdated = true;
+      break;
+    }
+  }
+  if (!seqUpdated && hasImplicitAesIv) {
+    const extm3uIdx = kept.findIndex((l) => l.trim().startsWith('#EXTM3U'));
+    kept.splice(extm3uIdx >= 0 ? extm3uIdx + 1 : 0, 0, `#EXT-X-MEDIA-SEQUENCE:${count}`);
+  }
+
   const out: string[] = [];
   let seenSegment = false;
   for (const l of kept) {

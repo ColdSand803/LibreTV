@@ -192,6 +192,8 @@ export interface SourceHealthEntry {
 }
 
 interface AppState extends AppSettings {
+  /** 客户端本地存储是否已完成首次水合（不进 localStorage） */
+  _hydrated: boolean;
   /** 部署者通过 DEFAULT_SOURCES 环境变量预置的源（服务端下发，不持久化） */
   envSources: SourceConfig[];
   /** 已向用户展示过并自动勾选过的预置源 key（持久化：用户取消勾选后不再反复勾上） */
@@ -291,6 +293,7 @@ interface AppState extends AppSettings {
   /** 清除全部跳过片段（设置面板的「清除全部」入口） */
   clearAllSkipMarks: () => void;
   markEnvSubsSeen: (urls: string[]) => void;
+  markHydrated: () => void;
   updateSettings: (patch: Partial<Omit<AppSettings, 'customAPIs' | 'selectedKeys'>>) => void;
 }
 
@@ -314,6 +317,7 @@ function nextCustomKey(apiList: SourceConfig[]): string {
 export const useAppStore = create<AppState>()(
   persist(
     (set, get) => ({
+      _hydrated: false,
       customAPIs: [],
       envSources: [],
       envKeysSeen: [],
@@ -401,18 +405,33 @@ export const useAppStore = create<AppState>()(
       setSelectedKeys: (keys) => set({ selectedKeys: keys }),
 
       setEnvSources: (list) => {
-        // 预置源首次出现时自动勾选（开箱即搜）；用户此后取消勾选不会被反复勾回
+        // 预置源首次出现时自动勾选（开箱即搜）；用户此后取消勾选不会被反复勾回。
+        // 若是内置大批量 preset_* 源（多达数十个），首次仅自动勾选前 10 个优质 HTTPS 源，
+        // 避免新用户首次搜索同时打满近 40 个源造成超时与线程池拥塞；其余源仍展示在设置中可自由勾选。
+        const MAX_AUTO_PRESET_SOURCES = 10;
         const seen = new Set(get().envKeysSeen);
         const freshKeys = list.map((s) => s.key).filter((k) => !seen.has(k));
-        // 成人内容过滤开启时，成人预置源不自动勾选
+        let autoPresetCount = 0;
         const toSelect = freshKeys.filter((k) => {
           const src = list.find((s) => s.key === k);
-          return !src?.isAdult || !get().yellowFilter;
+          if (!src) return false;
+          if (src.isAdult && get().yellowFilter) return false;
+          if (src.key.startsWith('preset_')) {
+            if (!src.url.startsWith('https://') || src.url.includes('?url=')) return false;
+            if (autoPresetCount >= MAX_AUTO_PRESET_SOURCES) return false;
+            autoPresetCount += 1;
+          }
+          return true;
         });
+        const prevEnv = get().envSources;
+        const sameEnv =
+          prevEnv.length === list.length &&
+          prevEnv.every((s, idx) => s.key === list[idx]?.key && s.url === list[idx]?.url);
+        if (freshKeys.length === 0 && sameEnv) return;
         set({
           envSources: list,
-          envKeysSeen: [...get().envKeysSeen, ...freshKeys],
-          selectedKeys: [...get().selectedKeys, ...toSelect],
+          envKeysSeen: Array.from(new Set([...get().envKeysSeen, ...freshKeys])),
+          selectedKeys: Array.from(new Set([...get().selectedKeys, ...toSelect])),
         });
       },
 
@@ -584,11 +603,18 @@ export const useAppStore = create<AppState>()(
       setLiveEnvSources: (list) => {
         // 预置直播源首次出现时自动启用；用户此后停用不会被反复勾回
         const seen = new Set(get().liveEnvKeysSeen);
-        const freshUrls = list.filter((s) => !seen.has(s.key)).map((s) => s.url);
+        const freshItems = list.filter((s) => !seen.has(s.key));
+        const freshUrls = freshItems.map((s) => s.url);
+        const freshKeys = freshItems.map((s) => s.key);
+        const prevLiveEnv = get().liveEnvSources;
+        const sameEnv =
+          prevLiveEnv.length === list.length &&
+          prevLiveEnv.every((s, idx) => s.key === list[idx]?.key && s.url === list[idx]?.url);
+        if (freshKeys.length === 0 && sameEnv) return;
         set({
           liveEnvSources: list,
-          liveEnvKeysSeen: [...get().liveEnvKeysSeen, ...list.map((s) => s.key)],
-          liveSelectedUrls: [...get().liveSelectedUrls, ...freshUrls],
+          liveEnvKeysSeen: Array.from(new Set([...get().liveEnvKeysSeen, ...freshKeys])),
+          liveSelectedUrls: Array.from(new Set([...get().liveSelectedUrls, ...freshUrls])),
         });
       },
 
@@ -767,6 +793,10 @@ export const useAppStore = create<AppState>()(
         const seen = new Set(get().envSubsSeen);
         for (const u of urls) seen.add(u);
         set({ envSubsSeen: [...seen] });
+      },
+
+      markHydrated: () => {
+        if (!get()._hydrated) set({ _hydrated: true });
       },
 
       setQuality: (entries) => {
@@ -952,19 +982,31 @@ export const useAppStore = create<AppState>()(
  *   rehydrate 会先把它读进内存，这里合并后一次性搬迁进 IndexedDB，快照随下次持久化自然瘦身；
  * - 顺带清理表中过期行；IndexedDB 不可用时静默跳过（本会话仍可测活，只是不缓存）。
  */
+let liveProbeHydrated = false;
+
 export async function hydrateLiveProbeResults(): Promise<void> {
+  if (liveProbeHydrated) return;
+  liveProbeHydrated = true;
   try {
     const now = Date.now();
+    const mem = useAppStore.getState().liveProbeResults;
     const stored = await loadLiveProbeResults();
-    const merged: Record<string, LiveProbeEntry> = { ...useAppStore.getState().liveProbeResults, ...stored };
+    const merged: Record<string, LiveProbeEntry> = { ...mem, ...stored };
+    if (Object.keys(merged).length === 0) return;
     const fresh: Record<string, LiveProbeEntry> = {};
+    let hasExpired = false;
     for (const [url, e] of Object.entries(merged)) {
       if (now - e.timestamp < LIVE_PROBE_TTL_MS) fresh[url] = e;
+      else hasExpired = true;
     }
-    // 全量比对后整体覆写，同时覆盖「旧快照搬迁」与「表内过期行清理」两种情况
-    await clearLiveProbeResultsDb();
-    await saveLiveProbeResults(fresh);
-    useAppStore.setState({ liveProbeResults: fresh });
+    const hadLegacyMem = Object.keys(mem).length > 0;
+    if (hasExpired || hadLegacyMem) {
+      await clearLiveProbeResultsDb();
+      await saveLiveProbeResults(fresh);
+    }
+    if (Object.keys(fresh).length > 0 || hadLegacyMem) {
+      useAppStore.setState({ liveProbeResults: fresh });
+    }
   } catch {
     // 隐私模式 / IndexedDB 被禁用：放弃持久化，不影响内存态
   }

@@ -1,5 +1,5 @@
 import type { DoubanItem } from './types';
-import { fetchUpstream, getCache, setCache } from './fetch-utils';
+import { fetchUpstream, getCache, setCache, withSingleflight } from './fetch-utils';
 
 /**
  * 豆瓣推荐数据获取（服务端直连，带内存缓存与降级链）。
@@ -36,53 +36,62 @@ export async function fetchDoubanRecommend(
   const cached = getCache<DoubanItem[]>(cacheKey);
   if (cached) return cached;
 
-  const target = `${DOUBAN_API}?type=${type}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageSize}&page_start=${pageStart}`;
+  return withSingleflight(cacheKey, async () => {
+    const again = getCache<DoubanItem[]>(cacheKey);
+    if (again) return again;
 
-  let raw: DoubanRawSubject[] | undefined;
+    const target = `${DOUBAN_API}?type=${type}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageSize}&page_start=${pageStart}`;
 
-  // 1) 服务端直连
-  try {
-    const res = await fetchUpstream(target, {
-      timeoutMs: 8000,
-      headers: { 'User-Agent': UA, Referer: 'https://movie.douban.com/', Accept: 'application/json' },
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { subjects?: DoubanRawSubject[] };
-      raw = data.subjects;
+    let raw: DoubanRawSubject[] | undefined;
+
+    // 1) 服务端直连
+    try {
+      const res = await fetchUpstream(target, {
+        timeoutMs: 8000,
+        headers: { 'User-Agent': UA, Referer: 'https://movie.douban.com/', Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { subjects?: DoubanRawSubject[] };
+        raw = data.subjects;
+      } else {
+        await res.body?.cancel().catch(() => {});
+      }
+    } catch {
+      // 忽略，走降级
     }
-  } catch {
-    // 忽略，走降级
-  }
 
-  // 2) 降级：经 FALLBACK_CORS_PROXY
-  if (!raw) {
-    for (const proxy of fallbackProxies()) {
-      try {
-        const res = await fetchUpstream(proxy + encodeURIComponent(target), {
-          timeoutMs: 8000,
-          headers: { Accept: 'application/json' },
-        });
-        if (res.ok) {
-          const data = (await res.json()) as { subjects?: DoubanRawSubject[] };
-          raw = data.subjects;
-          if (raw) break;
+    // 2) 降级：经 FALLBACK_CORS_PROXY
+    if (!raw) {
+      for (const proxy of fallbackProxies()) {
+        try {
+          const res = await fetchUpstream(proxy + encodeURIComponent(target), {
+            timeoutMs: 8000,
+            headers: { Accept: 'application/json' },
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { subjects?: DoubanRawSubject[] };
+            raw = data.subjects;
+            if (raw) break;
+          } else {
+            await res.body?.cancel().catch(() => {});
+          }
+        } catch {
+          // 继续尝试下一个
         }
-      } catch {
-        // 继续尝试下一个
       }
     }
-  }
 
-  if (!raw) throw new Error('豆瓣推荐获取失败');
+    if (!raw) throw new Error('豆瓣推荐获取失败');
 
-  const items: DoubanItem[] = raw.map((s) => ({
-    id: s.id,
-    title: s.title,
-    cover: s.cover,
-    rating: s.rate && s.rate !== '0' ? s.rate : undefined,
-    isTv: type === 'tv',
-  }));
+    const items: DoubanItem[] = raw.map((s) => ({
+      id: s.id,
+      title: s.title,
+      cover: s.cover,
+      rating: s.rate && s.rate !== '0' ? s.rate : undefined,
+      isTv: type === 'tv',
+    }));
 
-  setCache(cacheKey, items, CACHE_TTL);
-  return items;
+    setCache(cacheKey, items, CACHE_TTL);
+    return items;
+  });
 }

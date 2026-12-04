@@ -37,7 +37,9 @@ function memoryTarget(filename: string, confirmOverBytes = 500 * 1024 * 1024): S
   const flush = () => {
     if (done) return;
     done = true;
-    const blob = new Blob(chunks.map((c) => c.buffer as ArrayBuffer));
+    // 直接传入 Uint8Array 视图，保留 byteOffset/byteLength，并在成块后立即释放分片数组降低峰值内存
+    const blob = new Blob(chunks as BlobPart[]);
+    chunks.length = 0;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;

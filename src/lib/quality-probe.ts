@@ -6,6 +6,7 @@ import {
 } from './codec-parse';
 import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from './cms-parser';
 import { fetchUpstream } from './fetch-utils';
+import { stripAdGroups } from './m3u8';
 import { inferHeightFromBitrate } from './quality';
 import { checkUpstreamAllowed } from './ssrf';
 import type { QualityProbeItem, QualityProbeResult, SourceConfig } from './types';
@@ -222,10 +223,15 @@ async function fetchBytesPrefix(
 ): Promise<Uint8Array | undefined> {
   const verdict = await checkUpstreamAllowed(url);
   if (!verdict.ok) return undefined;
+  const headers = probeHeaders(source);
+  if (maxBytes > 0) {
+    headers.Range = `bytes=0-${maxBytes - 1}`;
+  }
   const res = await fetchUpstream(url, {
     timeoutMs: 6000,
-    headers: probeHeaders(source),
+    headers,
     signal,
+    skipFirstHopCheck: true,
   });
   if (!res.ok) return undefined;
   return readBytesPrefix(res, maxBytes);
@@ -241,7 +247,9 @@ async function probeSegmentResolution(
   source: SourceConfig,
   signal: AbortSignal
 ): Promise<number | undefined> {
-  const list = parseMediaPlaylist(text);
+  // 先剔除片头广告段：避免把 480P 贴片广告误测成整部正片的分辨率
+  const cleaned = stripAdGroups(text);
+  const list = parseMediaPlaylist(cleaned || text);
   if (!list.firstSegment) return undefined;
 
   // fMP4：moov 在 init segment 里，比媒体分片小得多且一定含分辨率，优先走这条
@@ -276,8 +284,15 @@ async function probeSegmentResolution(
 
 /** 取影片的播放地址列表（与 /api/detail 同逻辑：列表接口优先，拿不到再爬详情页） */
 async function fetchEpisodes(source: SourceConfig, id: string, signal: AbortSignal): Promise<string[]> {
-  const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
-  const res = await fetchUpstream(api, { timeoutMs: 6000, headers: cmsRequestHeaders(), signal });
+  const base = source.url.replace(/\/+$/, '');
+  const sep = base.includes('?') ? '&' : '?';
+  const api = `${base}${sep}ac=videolist&ids=${encodeURIComponent(id)}`;
+  const res = await fetchUpstream(api, {
+    timeoutMs: 6000,
+    headers: cmsRequestHeaders(),
+    signal,
+    skipFirstHopCheck: true,
+  });
   if (res.ok) {
     try {
       const detail = parseDetail(await res.json(), source);
@@ -296,6 +311,7 @@ async function fetchEpisodes(source: SourceConfig, id: string, signal: AbortSign
     timeoutMs: 6000,
     headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
     signal,
+    skipFirstHopCheck: true,
   });
   if (!detailRes.ok) return [];
   return parseDetailPageHtml(await detailRes.text(), source).episodes;

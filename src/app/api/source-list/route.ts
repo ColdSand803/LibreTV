@@ -1,11 +1,14 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
 import { checkLiveUrlAllowed, checkUpstreamAllowed, isValidProxyUrl } from '@/lib/ssrf';
-import { fetchUpstream } from '@/lib/fetch-utils';
+import { fetchUpstream, readTextWithByteLimit, withSingleflight } from '@/lib/fetch-utils';
 import { describeParseStats, parseSubscriptionJson, parseSubscriptionPayload, withSkipped } from '@/lib/tvbox-parser';
 import type { SourceListPayload } from '@/lib/types';
 
 export const runtime = 'nodejs';
+
+/** 远程订阅配置体积上限（5MB） */
+const MAX_SOURCE_LIST_BYTES = 5 * 1024 * 1024;
 
 /**
  * 拉取远程数据源订阅，自动识别两种格式：
@@ -32,12 +35,18 @@ export async function GET(req: Request) {
   }
 
   try {
-    const res = await fetchUpstream(target, { timeoutMs: 8000, headers: { Accept: 'application/json' } });
-    if (!res.ok) {
-      return NextResponse.json({ error: `订阅地址返回 HTTP ${res.status}` }, { status: 502 });
-    }
-    // 读文本而非 res.json()：部分配置带注释/尾随逗号，需要宽容解析
-    const text = await res.text();
+    const text = await withSingleflight(`source-list:${target}`, async () => {
+      const res = await fetchUpstream(target, {
+        timeoutMs: 8000,
+        headers: { Accept: 'application/json' },
+        skipFirstHopCheck: true,
+      });
+      if (!res.ok) {
+        throw Object.assign(new Error(`订阅地址返回 HTTP ${res.status}`), { httpStatus: 502 });
+      }
+      // 读文本而非 res.json()：部分配置带注释/尾随逗号，需要宽容解析
+      return readTextWithByteLimit(res, MAX_SOURCE_LIST_BYTES);
+    });
 
     let parsed;
     try {

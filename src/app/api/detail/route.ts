@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { guardRequest } from '@/lib/api-guard';
 import { cmsRequestHeaders, parseDetail, parseDetailPageHtml } from '@/lib/cms-parser';
-import { fetchUpstream, getCache, setCache } from '@/lib/fetch-utils';
+import { fetchUpstream, getCache, readTextWithByteLimit, setCache } from '@/lib/fetch-utils';
 import { checkUpstreamAllowed } from '@/lib/ssrf';
 import type { SourceConfig, VideoDetail } from '@/lib/types';
 
@@ -59,9 +59,16 @@ export async function GET(req: Request) {
 
     let resolved: VideoDetail | null = null;
 
-    // 1) 标准列表接口
-    const api = `${source.url.replace(/\/+$/, '')}?ac=videolist&ids=${encodeURIComponent(id)}`;
-    const res = await fetchUpstream(api, { timeoutMs: 10000, headers: cmsRequestHeaders() });
+    // 1) 标准列表接口（兼容本身已带查询参数的源地址）
+    const cleanBase = source.url.replace(/\/+$/, '');
+    const sep = cleanBase.includes('?') ? '&' : '?';
+    const api = `${cleanBase}${sep}ac=videolist&ids=${encodeURIComponent(id)}`;
+    const res = await fetchUpstream(api, {
+      timeoutMs: 10000,
+      headers: cmsRequestHeaders(),
+      skipFirstHopCheck: true,
+      signal: req.signal,
+    });
     if (res.ok) {
       const data = await res.json();
       try {
@@ -69,13 +76,14 @@ export async function GET(req: Request) {
         if (detail.episodes.length > 0) {
           resolved = detail;
         }
-        // 有详情但无播放地址 → 继续尝试详情页
       } catch {
         // 列表接口无内容 → 继续尝试详情页
       }
+    } else {
+      await res.body?.cancel().catch(() => {});
     }
 
-    // 2) 详情页 HTML 提取
+    // 2) 详情页 HTML 提取（限制最大 2MB，防异常大页面耗尽内存）
     if (!resolved && /^https?:\/\//.test(detailRoot)) {
       const detailVerdict = await checkUpstreamAllowed(detailRoot);
       if (!detailVerdict.ok) {
@@ -85,10 +93,14 @@ export async function GET(req: Request) {
       const detailRes = await fetchUpstream(detailUrl, {
         timeoutMs: 10000,
         headers: { 'User-Agent': cmsRequestHeaders()['User-Agent'] },
+        skipFirstHopCheck: true,
+        signal: req.signal,
       });
       if (detailRes.ok) {
-        const html = await detailRes.text();
+        const html = await readTextWithByteLimit(detailRes, 2 * 1024 * 1024);
         resolved = parseDetailPageHtml(html, source);
+      } else {
+        await detailRes.body?.cancel().catch(() => {});
       }
     }
 

@@ -36,6 +36,8 @@ const candidateKey = (c: Candidate) => `${c.source.key}_${c.result.vodId}`;
 const isCurrentCandidate = (c: Candidate, sourceKey: string, vodId: string) =>
   c.source.key === sourceKey && String(c.result.vodId) === String(vodId);
 
+const DETAIL_SPEED_CONCURRENCY = 4;
+
 export function SwitchSourceModal({
   currentTitle,
   currentSourceKey,
@@ -49,7 +51,12 @@ export function SwitchSourceModal({
   currentIndex: number;
   onClose: () => void;
 }) {
-  const store = useAppStore();
+  const selectedKeys = useAppStore((s) => s.selectedKeys);
+  const envSources = useAppStore((s) => s.envSources);
+  const customAPIs = useAppStore((s) => s.customAPIs);
+  const yellowFilter = useAppStore((s) => s.yellowFilter);
+  const imageProxyMode = useAppStore((s) => s.imageProxyMode);
+  const customImageProxy = useAppStore((s) => s.customImageProxy);
   const router = useRouter();
   const { toast } = useToast();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -71,16 +78,17 @@ export function SwitchSourceModal({
   useFocusTrap(true, panelRef);
 
   const sources = useMemo(() => {
+    const stateSlice = { customAPIs, envSources };
     // selectedKeys 可能含历史残留的重复 key：按 key 去重，避免同源重复搜索/测速与 React key 撞车
     const seen = new Set<string>();
-    return store.selectedKeys
-      .map((key) => resolveSource(store, key))
+    return selectedKeys
+      .map((key) => resolveSource(stateSlice, key))
       .filter((s): s is SourceConfig => {
         if (!s || seen.has(s.key)) return false;
         seen.add(s.key);
         return true;
       });
-  }, [store]);
+  }, [selectedKeys, customAPIs, envSources]);
 
   useEffect(() => {
     // 弹窗打开期间锁定背景滚动；Esc 关闭（与其它弹窗一致）
@@ -104,43 +112,109 @@ export function SwitchSourceModal({
     const controller = new AbortController();
     let cancelled = false;
 
+    const title = currentTitle.trim();
+    const sourceByKey = new Map(sources.map((s) => [s.key, s]));
+    const queuedKeys = new Set<string>();
+    const pendingQueue: Candidate[] = [];
+    let activeWorkers = 0;
+    let searchFinished = false;
+    let idleResolvers: Array<() => void> = [];
+
+    const checkIdle = () => {
+      if (searchFinished && pendingQueue.length === 0 && activeWorkers === 0) {
+        const list = idleResolvers;
+        idleResolvers = [];
+        for (const r of list) r();
+      }
+    };
+
+    const upsertCandidate = (next: Candidate) => {
+      if (cancelled) return;
+      const key = candidateKey(next);
+      setCandidates((prev) => {
+        const idx = prev.findIndex((x) => candidateKey(x) === key);
+        if (idx < 0) return [...prev, next];
+        const copy = prev.slice();
+        copy[idx] = next;
+        return copy;
+      });
+    };
+
+    const pumpWorkers = () => {
+      while (activeWorkers < DETAIL_SPEED_CONCURRENCY && pendingQueue.length > 0 && !cancelled) {
+        const item = pendingQueue.shift()!;
+        activeWorkers += 1;
+        void (async () => {
+          try {
+            const r = await api.detailSpeed(item.result.vodId, item.source, controller.signal);
+            if (cancelled) return;
+            upsertCandidate({
+              ...item,
+              ok: r.ok,
+              ms: r.ms,
+              episodes: r.detail?.episodes.length ?? 0,
+              error: r.ok ? undefined : r.error,
+            });
+          } finally {
+            activeWorkers -= 1;
+            if (!cancelled) {
+              pumpWorkers();
+              checkIdle();
+            }
+          }
+        })();
+      }
+    };
+
+    const enqueueHits = (sourceKey: string, hits: SearchResultItem[]) => {
+      if (cancelled || queuedKeys.has(sourceKey)) return;
+      const source = sourceByKey.get(sourceKey);
+      if (!source) return;
+      const exact =
+        hits.find((r) => (r.name || '').trim() === title) ??
+        hits.find((r) => (r.name || '').trim().startsWith(title));
+      if (!exact) return;
+      queuedKeys.add(sourceKey);
+      setPhase((prev) => (prev === 'searching' ? 'testing' : prev));
+      pendingQueue.push({ source, result: exact });
+      pumpWorkers();
+    };
+
     (async () => {
-      // 1) 并行搜索所有选中源
+      // 流式搜索 + 限并发边搜边测：快源 300ms 内即可出结果并可立即切换，不再被慢源拖住 10s
+      setCandidates([]);
       setPhase('searching');
+      let seenSourceEvents = 0;
       try {
-        const { list } = await api.search(currentTitle, sources, store.yellowFilter, { signal: controller.signal });
+        const { list } = await api.search(currentTitle, sources, yellowFilter, {
+          signal: controller.signal,
+          onSource: (ev) => {
+            seenSourceEvents += 1;
+            if (ev.ok && ev.list.length > 0) {
+              enqueueHits(ev.sourceKey, ev.list);
+            }
+          },
+        });
         if (cancelled) return;
 
-        // 匹配口径：优先完全同名，其次名称以标题开头（兼容「小偷 HD」「小偷[电影解说]」这类修饰名）。
-        // 都没有则不展示该源——不再兜底取搜索第一条，避免把搜到的其他影片（如搜「小偷」
-        // 命中的《宝贝 小偷与大盗》）误当成换源目标。
-        const title = currentTitle.trim();
-        const matched: Candidate[] = [];
-        for (const s of sources) {
-          const hits = list.filter((r) => r.sourceKey === s.key);
-          const exact =
-            hits.find((r) => (r.name || '').trim() === title) ??
-            hits.find((r) => (r.name || '').trim().startsWith(title));
-          if (exact) matched.push({ source: s, result: exact });
+        // 命中服务端短缓存时只推 done 不推 source 事件，此处统一兜底入队
+        if (seenSourceEvents === 0 && list.length > 0) {
+          for (const s of sources) {
+            const hits = list.filter((r) => r.sourceKey === s.key);
+            if (hits.length > 0) enqueueHits(s.key, hits);
+          }
         }
 
-        // 2) 并发测速（详情接口耗时）并获取集数
-        setPhase('testing');
-        await Promise.all(
-          matched.map(async (c) => {
-            const r = await api.detailSpeed(c.result.vodId, c.source, controller.signal);
-            if (cancelled) return;
-            c.ok = r.ok;
-            c.ms = r.ms;
-            c.episodes = r.detail?.episodes.length ?? 0;
-            c.error = r.ok ? undefined : r.error;
-          })
-        );
+        searchFinished = true;
+        if (pendingQueue.length > 0 || activeWorkers > 0) {
+          await new Promise<void>((resolve) => {
+            idleResolvers.push(resolve);
+            checkIdle();
+          });
+        }
         if (cancelled) return;
-        setCandidates(matched);
         setPhase('done');
       } catch (err) {
-        // 主动中止不算失败，不提示
         const aborted = err instanceof DOMException && err.name === 'AbortError';
         if (!cancelled && !aborted) {
           toast(err instanceof Error ? err.message : '换源搜索失败', 'error');
@@ -152,11 +226,10 @@ export function SwitchSourceModal({
     return () => {
       cancelled = true;
       controller.abort();
-      // 换片重搜 / 关闭面板时，单独发起的重测也要跟着停
       retestAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentTitle, store.yellowFilter]);
+  }, [currentTitle, yellowFilter]);
 
   const { qualities, probing, progress, probe, retry } = useQualityProbe(sources);
 
@@ -282,10 +355,10 @@ export function SwitchSourceModal({
               {currentTitle}
             </h2>
             <p className="text-xs text-faint">
-              {phase === 'searching'
+              {phase === 'searching' && sorted.length === 0
                 ? '正在搜索各资源...'
-                : phase === 'testing'
-                  ? '正在测试各资源速率...'
+                : phase !== 'done'
+                  ? `正在测速其余来源... · 已出 ${sorted.length} 个（${sorted.filter((c) => c.ok).length} 个可用）`
                   : `共 ${sorted.length} 个来源 · ${sorted.filter((c) => c.ok).length} 个可用`}
             </p>
             {phase === 'done' && progress.total > 0 && (
@@ -308,7 +381,7 @@ export function SwitchSourceModal({
 
         {/* 内容区独占剩余高度并自己滚动：标题与拖拽条始终可见，不随内容滚走 */}
         <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden scrollbar-thin">
-        {phase !== 'done' ? (
+        {sorted.length === 0 && phase !== 'done' ? (
           <LoadingState label={phase === 'searching' ? '搜索各资源中...' : '测速中...'} />
         ) : sorted.length === 0 ? (
           <EmptyState variant="plain" title="其他点播源未找到同名资源" />
@@ -381,8 +454,8 @@ export function SwitchSourceModal({
                     {c.result.pic && !coverFailed ? (
                       <SmartImage
                         url={c.result.pic}
-                        mode={store.imageProxyMode}
-                        customProxy={store.customImageProxy}
+                        mode={imageProxyMode}
+                        customProxy={customImageProxy}
                         alt={c.result.name}
                         className="w-full h-full object-cover"
                         onExhausted={() => setImgFailed((prev) => ({ ...prev, [key]: true }))}

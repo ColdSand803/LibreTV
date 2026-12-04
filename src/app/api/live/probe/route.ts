@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { guardRequest, jsonError } from '@/lib/api-guard';
-import { fetchUpstreamWithMeta } from '@/lib/fetch-utils';
+import { fetchUpstreamWithMeta, readTextWithByteLimit } from '@/lib/fetch-utils';
 import { withHostLimit } from '@/lib/host-gate';
 
 export const runtime = 'nodejs';
@@ -37,6 +37,8 @@ export const dynamic = 'force-dynamic';
 
 const MAX_URLS = 50;
 const CONCURRENCY = 16;
+/** 测活阶段读取 m3u8 文本的硬上限（512KB），防止伪装成 m3u8 的直链媒体打爆内存 */
+const MAX_PROBE_M3U8_BYTES = 512 * 1024;
 /**
  * 单个频道三级探测的总预算（含各级请求）。
  * 6s 对跨网慢 CDN 不够用：实测存在 TCP 0.4s + TLS 1.5s 的源，
@@ -133,7 +135,8 @@ async function fetchHeadersOnly(
   url: string,
   timeoutMs: number,
   referer?: string,
-  range = false
+  range = false,
+  signal?: AbortSignal
 ): Promise<FetchHeadResult> {
   const headers: Record<string, string> = {
     'User-Agent': UA,
@@ -149,6 +152,7 @@ async function fetchHeadersOnly(
     retries: 0,
     headers,
     allowPrivate: true,
+    signal,
   });
   const contentType = res.headers.get('content-type') || '';
   const isM3u8 =
@@ -157,8 +161,8 @@ async function fetchHeadersOnly(
 
   let text: string | undefined;
   if (isM3u8) {
-    // m3u8 是小文本，读取以供解析；分片则不读取
-    text = await res.text();
+    // m3u8 是小文本，带硬上限读取以供解析；分片则不读取
+    text = await readTextWithByteLimit(res, MAX_PROBE_M3U8_BYTES);
   } else if (res.body) {
     try { await res.body.cancel(); } catch { /* 忽略 */ }
   }
@@ -222,7 +226,11 @@ function elapsed(start: number): number {
  * 与分片可达性检查是两次独立请求（前者只取响应头即 cancel）。
  * 服务器忽略 Range 时按整段返回，读到 THROUGHPUT_BYTES 即停，不影响估算。
  */
-async function measureThroughput(segmentUrl: string, referer?: string): Promise<number | undefined> {
+async function measureThroughput(
+  segmentUrl: string,
+  referer?: string,
+  signal?: AbortSignal
+): Promise<number | undefined> {
   const start = performance.now();
   try {
     const { res } = await fetchUpstreamWithMeta(segmentUrl, {
@@ -235,6 +243,7 @@ async function measureThroughput(segmentUrl: string, referer?: string): Promise<
         ...(referer ? { Referer: referer } : {}),
       },
       allowPrivate: true,
+      signal,
     });
     if (!res.ok || !res.body) return undefined;
     const reader = res.body.getReader();
@@ -242,10 +251,18 @@ async function measureThroughput(segmentUrl: string, referer?: string): Promise<
     for (;;) {
       const remaining = THROUGHPUT_BUDGET_MS - (performance.now() - start);
       if (remaining <= 0) break;
-      const chunk = await Promise.race([
-        reader.read(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), remaining)),
-      ]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let chunk: ReadableStreamReadResult<Uint8Array> | null = null;
+      try {
+        chunk = await Promise.race([
+          reader.read(),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), remaining);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
       if (!chunk || chunk.done) break;
       bytes += chunk.value?.length ?? 0;
       if (bytes >= THROUGHPUT_BYTES) break;
@@ -261,7 +278,7 @@ async function measureThroughput(segmentUrl: string, referer?: string): Promise<
 }
 
 /** 两级探测：manifest →（master 时穿透 variant）→ 分片 */
-async function probeOne(url: string): Promise<ProbeOutcome> {
+async function probeOne(url: string, signal?: AbortSignal): Promise<ProbeOutcome> {
   const start = performance.now();
   const deadline = start + URL_BUDGET_MS;
   const remaining = () => deadline - performance.now();
@@ -271,7 +288,7 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
 
   try {
     // 第一级：入口地址
-    const entry = await fetchHeadersOnly(url, timeout(), referer);
+    const entry = await fetchHeadersOnly(url, timeout(), referer, false, signal);
     if (!entry.ok) {
       return { url, ok: false, status: entry.status, ms: elapsed(start), error: `入口响应 ${entry.status}` };
     }
@@ -323,7 +340,7 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
       return { url, ok: false, ms: elapsed(start), error: 'playlist 中没有可用的流地址' };
     }
     if (variant !== null) {
-      const variantRes = await fetchHeadersOnly(variant, timeout(), referer);
+      const variantRes = await fetchHeadersOnly(variant, timeout(), referer, false, signal);
       const variantText = (variantRes.text || '').replace(/^\uFEFF/, '').trimStart();
       if (!variantRes.ok || !HEADER_OK.test(variantText)) {
         return {
@@ -350,7 +367,8 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
       segmentUrl,
       Math.min(timeout(), SEGMENT_TIMEOUT_MS),
       referer,
-      true
+      true,
+      signal
     );
     // ms 只统计分片往返：三级累计耗时当作「延迟」对用户没有参考意义
     const segmentMs = elapsed(segmentStart);
@@ -368,7 +386,7 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
     // 分片可达：采样实际吞吐，识别「可达但限速」的源（绿点却播不了的主因）
     const kbps =
       remaining() > THROUGHPUT_MIN_REMAINING_MS
-        ? await measureThroughput(segmentUrl, referer)
+        ? await measureThroughput(segmentUrl, referer, signal)
         : undefined;
     return {
       url,
@@ -380,6 +398,7 @@ async function probeOne(url: string): Promise<ProbeOutcome> {
       kbps,
     };
   } catch (err) {
+    if (signal?.aborted) throw err;
     const timedOut = performance.now() >= deadline;
     return {
       url,
@@ -429,19 +448,28 @@ function ndjsonResponse(urls: string[], reqSignal: AbortSignal): Response {
         closed = true;
         try { controller.close(); } catch { /* 已关闭 */ }
       };
-      reqSignal.addEventListener('abort', () => { closed = true; }, { once: true });
+      const streamAbort = new AbortController();
+      const abortAll = () => {
+        closed = true;
+        streamAbort.abort();
+      };
+      reqSignal.addEventListener('abort', abortAll, { once: true });
 
       for (const o of cachedOutcomes) send(o);
 
       let cursor = 0;
       const worker = async () => {
         while (cursor < pending.length) {
-          if (closed || reqSignal.aborted) return;
+          if (closed || streamAbort.signal.aborted) return;
           const url = pending[cursor++];
-          const outcome = await withHostLimit(url, () => probeOne(url));
-          if (closed || reqSignal.aborted) return;
-          cacheSet(url, outcome);
-          send(outcome);
+          try {
+            const outcome = await withHostLimit(url, () => probeOne(url, streamAbort.signal), streamAbort.signal);
+            if (closed || streamAbort.signal.aborted) return;
+            cacheSet(url, outcome);
+            send(outcome);
+          } catch {
+            if (closed || streamAbort.signal.aborted) return;
+          }
         }
       };
       void Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, worker))
@@ -467,10 +495,13 @@ function cacheGet(url: string): ProbeOutcome | undefined {
     probeCache.delete(url);
     return undefined;
   }
+  probeCache.delete(url);
+  probeCache.set(url, entry);
   return entry.outcome;
 }
 
 function cacheSet(url: string, outcome: ProbeOutcome): void {
+  probeCache.delete(url);
   if (probeCache.size >= CACHE_MAX_ENTRIES) {
     const now = Date.now();
     for (const [k, v] of probeCache) {
@@ -524,16 +555,23 @@ export async function POST(req: Request) {
   let cursor = 0;
   const worker = async () => {
     while (cursor < pending.length) {
+      if (req.signal.aborted) return;
       const url = pending[cursor++];
-      const outcome = await withHostLimit(url, () => probeOne(url));
-      cacheSet(url, outcome);
-      outcomes.set(url, outcome);
+      try {
+        const outcome = await withHostLimit(url, () => probeOne(url, req.signal), req.signal);
+        if (req.signal.aborted) return;
+        cacheSet(url, outcome);
+        outcomes.set(url, outcome);
+      } catch {
+        if (req.signal.aborted) return;
+        outcomes.set(url, { url, ok: false, error: '探测失败' });
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pending.length) }, worker));
 
   return NextResponse.json(
-    { results: urls.map((u) => outcomes.get(u)!) },
+    { results: urls.map((u) => outcomes.get(u) ?? { url: u, ok: false, error: '已取消' }) },
     { headers: { 'Cache-Control': 'no-store' } }
   );
 }

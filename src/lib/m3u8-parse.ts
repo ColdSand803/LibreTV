@@ -100,6 +100,8 @@ function parseAesConf(line: string): AesConf | undefined {
 export interface ParseOptions {
   /** 剔除广告段（URL 特征的中插段 + 片头无特征插入段）；缺省 true */
   stripLeadAd?: boolean;
+  /** 可选取消信号（预取切集 / 离线下载取消时立即中断清单拉取） */
+  signal?: AbortSignal;
 }
 
 /** 解析播放列表：master 递归选档，media 输出分片清单。fetch 失败 / 超限直接抛错由调用方降级 */
@@ -114,7 +116,10 @@ export async function parseM3u8Playlist(
   // 否则 new URL(相对分片, 相对基址) 抛错，segments[].url 就停留在相对形式，
   // 与 hls.js 按绝对清单地址解析出的同一个分片不再是同一个缓存 key
   const base = makeAbsolute(url, documentBaseURI());
-  const res = await fetch(base, { headers: { Accept: '*/*' } });
+  const res = await fetch(base, {
+    headers: { Accept: '*/*' },
+    ...(opts?.signal ? { signal: opts.signal } : {}),
+  });
   if (!res.ok) throw new Error(`m3u8 拉取失败：HTTP ${res.status}`);
   // 剔除片头广告段要在统计时长/分片之前做，下载产物才不会带上广告
   const text = opts?.stripLeadAd === false ? await res.text() : stripAdGroups(await res.text());
@@ -160,9 +165,13 @@ export async function parseM3u8Playlist(
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (line.startsWith('#EXT-X-KEY')) {
-      // 取最后一次出现的 KEY（逐段换 key 的源不在支持范围）
-      const conf = parseAesConf(line);
-      if (conf) aesConf = { ...conf, uri: makeAbsolute(conf.uri, base) };
+      // METHOD=NONE 表示后续分片切回明文，必须清空前序 KEY，否则会对明文分片误做 AES 解密
+      if (/METHOD=NONE\b/i.test(line)) {
+        aesConf = undefined;
+      } else {
+        const conf = parseAesConf(line);
+        if (conf) aesConf = { ...conf, uri: makeAbsolute(conf.uri, base) };
+      }
       continue;
     }
     if (line.startsWith('#EXT-X-BYTERANGE')) {

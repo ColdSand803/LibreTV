@@ -38,6 +38,9 @@ jobs:
           cache: npm
 
       - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
 
       # next.config.ts 只在 DOCKER_BUILD=1 时启用 output: 'standalone'
       - name: 构建 standalone 产物

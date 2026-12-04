@@ -135,12 +135,12 @@ export const PRESET_CUSTOMER_SOURCES: SourceConfig[] = [
   {
     key: 'preset_bdzy1_com',
     name: '🎬百度云zy',
-    url: 'https://pz.v88.qzz.io/?url=https://api.apibdzy.com/api.php/provide/vod',
+    url: 'https://api.apibdzy.com/api.php/provide/vod',
   },
   {
     key: 'preset_lovedan_net',
     name: '🎬艾旦影视',
-    url: 'https://pz.v88.qzz.io/?url=https://lovedan.net/api.php/provide/vod',
+    url: 'https://lovedan.net/api.php/provide/vod',
   },
   {
     key: 'preset_lzizy_net',

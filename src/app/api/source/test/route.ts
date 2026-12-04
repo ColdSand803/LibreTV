@@ -29,12 +29,16 @@ export async function POST(req: Request) {
 
   const start = Date.now();
   try {
-    const res = await fetchUpstream(`${url}?ac=videolist&wd=test`, {
+    const sep = url.includes('?') ? '&' : '?';
+    const res = await fetchUpstream(`${url}${sep}ac=videolist&wd=test`, {
       timeoutMs: 6000,
       headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36', Accept: 'application/json' },
+      skipFirstHopCheck: true,
+      signal: req.signal,
     });
     const ms = Date.now() - start;
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return NextResponse.json({ ok: false, ms, error: `HTTP ${res.status}` });
     }
     const data = await res.json();

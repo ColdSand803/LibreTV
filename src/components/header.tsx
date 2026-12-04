@@ -1,14 +1,28 @@
 'use client';
 
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import { Suspense, useEffect, useState, useRef } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
-import { SourceManagerDrawer } from './source-manager';
-import { HistoryPanel } from './history-panel';
 import { requestShowDownloadManager } from './download-manager';
 import { Icon } from './icon';
 import { SearchHistoryDropdown, useSearchHistory } from './search-history';
 import { cn } from '@/lib/utils';
+
+const SourceManagerDrawer = dynamic(
+  () => import('./source-manager').then((m) => m.SourceManagerDrawer),
+  { ssr: false }
+);
+const HistoryPanel = dynamic(
+  () => import('./history-panel').then((m) => m.HistoryPanel),
+  { ssr: false }
+);
+
+const SHOW_SETTINGS_EVENT = 'libretv:show-settings';
+
+export function requestShowSettings(): void {
+  window.dispatchEvent(new CustomEvent(SHOW_SETTINGS_EVENT));
+}
 
 export function Header(props: { showSearch?: boolean }) {
   return (
@@ -26,7 +40,9 @@ function HeaderContent({ showSearch = true }: { showSearch?: boolean }) {
   
   const [isScrolled, setIsScrolled] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsEverOpened, setSettingsEverOpened] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyEverOpened, setHistoryEverOpened] = useState(false);
   const [searchExpanded, setSearchExpanded] = useState(false);
   const [query, setQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -37,9 +53,17 @@ function HeaderContent({ showSearch = true }: { showSearch?: boolean }) {
     const handleScroll = () => {
       setIsScrolled(window.scrollY > 20);
     };
+    const handleShowSettings = () => {
+      setSettingsEverOpened(true);
+      setSettingsOpen(true);
+    };
     window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener(SHOW_SETTINGS_EVENT, handleShowSettings);
     handleScroll();
-    return () => window.removeEventListener('scroll', handleScroll);
+    return () => {
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener(SHOW_SETTINGS_EVENT, handleShowSettings);
+    };
   }, []);
 
   const submitSearch = (text: string) => {
@@ -148,6 +172,8 @@ function HeaderContent({ showSearch = true }: { showSearch?: boolean }) {
 
                 <input
                   ref={searchInputRef}
+                  tabIndex={searchExpanded ? 0 : -1}
+                  aria-hidden={!searchExpanded}
                   className={cn(
                     'bg-transparent text-white text-sm focus:outline-none ml-2 transition-all min-w-0',
                     searchExpanded ? 'w-full opacity-100' : 'w-0 opacity-0 pointer-events-none'
@@ -203,8 +229,11 @@ function HeaderContent({ showSearch = true }: { showSearch?: boolean }) {
             {!searchExpanded && (
               <button
                 type="button"
-                onClick={() => setHistoryOpen(true)}
-                className="p-1.5 sm:p-2 text-zinc-300 hover:text-white rounded-full hover:bg-white/10 transition-colors"
+                onClick={() => {
+                  setHistoryEverOpened(true);
+                  setHistoryOpen(true);
+                }}
+                className="p-1.5 sm:p-2 text-zinc-300 hover:text-white rounded-full hover:bg-white/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 title="观看历史"
                 aria-label="观看历史"
               >
@@ -215,7 +244,7 @@ function HeaderContent({ showSearch = true }: { showSearch?: boolean }) {
               <button
                 type="button"
                 onClick={requestShowDownloadManager}
-                className="p-1.5 sm:p-2 text-zinc-300 hover:text-white rounded-full hover:bg-white/10 transition-colors"
+                className="p-1.5 sm:p-2 text-zinc-300 hover:text-white rounded-full hover:bg-white/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
                 title="下载管理"
                 aria-label="下载管理"
               >
@@ -227,8 +256,11 @@ function HeaderContent({ showSearch = true }: { showSearch?: boolean }) {
             {!searchExpanded && (
               <button
                 type="button"
-                onClick={() => setSettingsOpen(true)}
-                className="flex items-center gap-1 sm:gap-2 group focus:outline-none shrink-0"
+                onClick={() => {
+                  setSettingsEverOpened(true);
+                  setSettingsOpen(true);
+                }}
+                className="flex items-center gap-1 sm:gap-2 group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white rounded-md shrink-0"
                 title="账户设置与采集源管理"
                 aria-label="设置与采集源管理"
               >
@@ -268,8 +300,12 @@ function HeaderContent({ showSearch = true }: { showSearch?: boolean }) {
         </div>
       </header>
 
-      <SourceManagerDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
-      <HistoryPanel open={historyOpen} onClose={() => setHistoryOpen(false)} />
+      {settingsEverOpened && (
+        <SourceManagerDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      )}
+      {historyEverOpened && (
+        <HistoryPanel open={historyOpen} onClose={() => setHistoryOpen(false)} />
+      )}
     </>
   );
 }

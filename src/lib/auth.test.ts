@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
 import { afterEach, beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
-import { SESSION_COOKIE, checkPassword, checkRateLimit, clearRateLimit, sessionFromCookieHeader, signSession, verifySession } from './auth';
+import {
+  SESSION_COOKIE,
+  checkPassword,
+  checkRateLimit,
+  clearRateLimit,
+  recordAuthFailure,
+  sessionFromCookieHeader,
+  signSession,
+  verifySession,
+} from './auth';
 
 /**
  * 会话鉴权单测：HMAC 签名/校验、过期、防篡改、密码恒定时间比较、登录限流。
@@ -56,6 +65,23 @@ describe('signSession / verifySession', () => {
     expect(verifySession('no-dot-token')).toBe(false);
     expect(verifySession('.sig')).toBe(false);
     expect(verifySession('abc.not-hex-sig')).toBe(false);
+  });
+
+  it('配置固定 PROXY_SECRET 时轮换 PASSWORD 仍会使旧会话失效', () => {
+    const prevSecret = process.env.PROXY_SECRET;
+    const prevPass = process.env.PASSWORD;
+    process.env.PROXY_SECRET = 'fixed-proxy-secret-key';
+    process.env.PASSWORD = 'old-password';
+    try {
+      const { token } = signSession();
+      expect(verifySession(token)).toBe(true);
+      process.env.PASSWORD = 'rotated-new-password';
+      expect(verifySession(token)).toBe(false);
+    } finally {
+      if (prevSecret === undefined) delete process.env.PROXY_SECRET;
+      else process.env.PROXY_SECRET = prevSecret;
+      process.env.PASSWORD = prevPass;
+    }
   });
 });
 
@@ -123,5 +149,25 @@ describe('checkRateLimit', () => {
     expect(checkRateLimit('1.2.3.4')).toBe(false);
     clearRateLimit('1.2.3.4');
     expect(checkRateLimit('1.2.3.4')).toBe(true);
+  });
+
+  it('全局失败熔断：伪造大量不同 IP 连续试错密码达到上限后统一拦截，窗口过期后自动恢复', () => {
+    vi.useFakeTimers();
+    // 设在历史时间点，退出 fakeTimers 后不影响真实时间下的后续用例
+    vi.setSystemTime(new Date('2020-01-01T00:00:00Z'));
+    try {
+      for (let i = 0; i < 200; i++) {
+        expect(checkRateLimit(`198.51.100.${i % 250}-${i}`)).toBe(true);
+        recordAuthFailure();
+      }
+      // 达到 200 次全局失败后，全新 IP 也会被熔断拦截
+      expect(checkRateLimit('203.0.113.99')).toBe(false);
+      // 11 分钟后窗口过期自动解除
+      vi.setSystemTime(new Date('2020-01-01T00:11:00Z'));
+      expect(checkRateLimit('203.0.113.99')).toBe(true);
+      clearRateLimit('203.0.113.99');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

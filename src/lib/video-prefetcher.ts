@@ -1,6 +1,7 @@
 import { parseM3u8Playlist, type ParsedPlaylist } from './m3u8-parse';
 import {
   buildSegmentCacheKey,
+  hasCachedSegment,
   loadCacheSettings,
   putCachedSegmentResilient,
   enforceQuota,
@@ -44,6 +45,8 @@ export interface PrefetchOptions {
   horizonSeconds?: number;
   lookBehindSeconds?: number;
   concurrency?: number;
+  /** 期望预取的清晰度高度（像素），避免多码率源预取最高档而播放器播低档造成 0 命中 */
+  preferredHeight?: number;
   onProgress?: (stats: PrefetchStats) => void;
 }
 
@@ -157,6 +160,7 @@ export class VideoPrefetcher {
   stop(): void {
     this.generation += 1;
     this.abort.abort();
+    this.wakeWaiters();
     this.setState({ state: 'idle', cached: 0, total: 0, bytes: 0 });
   }
 
@@ -164,9 +168,13 @@ export class VideoPrefetcher {
   setThrottled(value: boolean): void {
     this.throttled = value;
     if (!value) {
-      const waiters = this.waiters.splice(0);
-      for (const w of waiters) w();
+      this.wakeWaiters();
     }
+  }
+
+  private wakeWaiters(): void {
+    const waiters = this.waiters.splice(0);
+    for (const w of waiters) w();
   }
 
   getStats(): PrefetchStats {
@@ -191,18 +199,14 @@ export class VideoPrefetcher {
   private waitForResume(generation: number): Promise<void> {
     if (!this.throttled || generation !== this.generation) return Promise.resolve();
     return new Promise((resolve) => {
-      const check = setInterval(() => {
-        if (!this.throttled || generation !== this.generation) {
-          clearInterval(check);
-          resolve();
-        }
-      }, 500);
+      this.waiters.push(resolve);
     });
   }
 
   private async run(options: PrefetchOptions, settings: CacheSettings, descriptor: RunDescriptor): Promise<void> {
     const generation = ++this.generation;
     this.abort.abort();
+    this.wakeWaiters();
     this.abort = new AbortController();
     this.onProgress = options.onProgress;
     this.descriptor = descriptor;
@@ -213,7 +217,9 @@ export class VideoPrefetcher {
 
     let parsed: ParsedPlaylist;
     try {
-      parsed = await parseM3u8Playlist(options.m3u8Url);
+      parsed = await parseM3u8Playlist(options.m3u8Url, 0, options.preferredHeight, {
+        signal: this.abort.signal,
+      });
     } catch (err) {
       if (generation !== this.generation) return;
       this.setState({
@@ -269,6 +275,13 @@ export class VideoPrefetcher {
         const task = taskQueue[cursor++];
         if (!task) return;
         const key = buildSegmentCacheKey(task.url);
+        // 已在本地缓存中的分片直接跳过，避免暂停扩窗或窗口推进时重复拉取网络流量
+        if (await hasCachedSegment(key)) {
+          if (generation !== this.generation) return;
+          cached += 1;
+          this.setState({ state: 'running', cached, total: taskQueue.length, bytes });
+          continue;
+        }
         const started = performance.now();
         try {
           const res = await fetch(task.url, { signal: this.abort.signal, headers: { Accept: '*/*' } });

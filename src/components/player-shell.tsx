@@ -2,8 +2,20 @@
 
 import { useEffect, useRef, useState } from 'react';
 import Artplayer from 'artplayer';
-import artplayerPluginDanmuku from 'artplayer-plugin-danmuku';
-import Hls, { type HlsConfig } from 'hls.js';
+import Hls, { type HlsConfig } from 'hls.js/light';
+
+/** 浏览器原生直链视频格式（无需经 hls.js 解析清单） */
+const NATIVE_DIRECT_MEDIA_RE = /\.(mp4|m4v|webm|ogv|ogg|mov)([?#]|$)/i;
+
+function isNativeDirectMediaUrl(mediaUrl: string): boolean {
+  if (mediaUrl.startsWith('/api/proxy')) {
+    try {
+      const inner = new URL(mediaUrl, typeof location !== 'undefined' ? location.origin : 'http://localhost').searchParams.get('url');
+      if (inner) return NATIVE_DIRECT_MEDIA_RE.test(inner);
+    } catch { /* 忽略 */ }
+  }
+  return NATIVE_DIRECT_MEDIA_RE.test(mediaUrl);
+}
 
 import { PlaybackRecovery, describeHlsError } from '@/lib/playback-recovery';
 import { createHlsLoader } from '@/lib/hls-loader';
@@ -219,23 +231,28 @@ export function PlayerShell({
     };
   };
 
-  // 当前集预取（episodeKey 缺省 = 关闭，见 ensure 内部 settings.enabled 判断）
+  // 当前集预取（episodeKey 缺省 = 关闭，见 ensure 内部 settings.enabled 判断；直链 MP4 跳过 m3u8 预取）
   const ensurePrefetch = (mediaUrl: string, currentTime: number, horizonSeconds?: number) => {
     const p = propsRef.current;
-    if (!p.episodeKey) return;
+    if (!p.episodeKey || isNativeDirectMediaUrl(mediaUrl)) return;
+    const hls = hlsRef.current;
+    const activeHeight =
+      hls && hls.currentLevel >= 0 ? hls.levels?.[hls.currentLevel]?.height : undefined;
     getVideoPrefetcher().ensure({
       m3u8Url: mediaUrl,
       currentTime,
       episodeKey: p.episodeKey,
       horizonSeconds,
+      preferredHeight: activeHeight,
       onProgress: (stats) => {
         // 当前集预取完成且存在下一集：用独立预取器预热下一集前 7 分钟
-        if (stats.state === 'done' && p.nextUrl && p.nextEpisodeKey) {
+        if (stats.state === 'done' && p.nextUrl && p.nextEpisodeKey && !isNativeDirectMediaUrl(p.nextUrl)) {
           getNextEpisodePrefetcher().ensure({
             m3u8Url: p.nextUrl,
             currentTime: 0,
             episodeKey: p.nextEpisodeKey,
             horizonSeconds: 420,
+            preferredHeight: activeHeight,
           });
         }
       },
@@ -349,9 +366,8 @@ export function PlayerShell({
     restoreCleanupRef.current?.();
     restoreCleanupRef.current = null;
     hlsRef.current?.destroy();
+    hlsRef.current = null;
     currentMediaUrlRef.current = mediaUrl;
-    const hls = new Hls(buildHlsConfig());
-    hlsRef.current = hls;
 
     let restoreInFlight = false;
     const restoreAndStart = async () => {
@@ -387,9 +403,48 @@ export function PlayerShell({
     const restoreEvents = ['loadedmetadata', 'durationchange', 'canplay'] as const;
     const onRestoreEvent = () => { void restoreAndStart(); };
     restoreEvents.forEach((event) => video.addEventListener(event, onRestoreEvent));
+
+    // 直链 MP4/WebM 或不支持 MSE 的 Safari 原生 HLS：直接走原生 <video> 链路
+    const useNative = isNativeDirectMediaUrl(mediaUrl) || !Hls.isSupported();
+    if (useNative) {
+      if (!isNativeDirectMediaUrl(mediaUrl) && !video.canPlayType('application/vnd.apple.mpegurl')) {
+        setError('当前浏览器不支持 HLS 视频播放');
+        return;
+      }
+      const onNativePlaying = () => {
+        mediaHealthyRef.current = true;
+      };
+      const onNativeError = () => {
+        if (allowProxyFallback && !mediaUrl.startsWith('/api/proxy')) {
+          showHint('直连失败，改用代理重试...');
+          setupHls(video, `/api/proxy?url=${encodeURIComponent(mediaUrl)}`, false);
+          return;
+        }
+        if (playbackStartedRef.current && propsRef.current.onRequestSwitchSource) {
+          propsRef.current.onRequestSwitchSource('原生媒体流连接中断');
+        } else {
+          setError('视频加载失败，请尝试其他视频源');
+        }
+      };
+      video.addEventListener('playing', onNativePlaying);
+      video.addEventListener('error', onNativeError);
+      restoreCleanupRef.current = () => {
+        restoreEvents.forEach((event) => video.removeEventListener(event, onRestoreEvent));
+        video.removeEventListener('playing', onNativePlaying);
+        video.removeEventListener('error', onNativeError);
+      };
+      video.src = mediaUrl;
+      video.load();
+      video.play().catch(() => {});
+      return;
+    }
+
     restoreCleanupRef.current = () => {
       restoreEvents.forEach((event) => video.removeEventListener(event, onRestoreEvent));
     };
+
+    const hls = new Hls(buildHlsConfig());
+    hlsRef.current = hls;
 
     hls.loadSource(mediaUrl);
     hls.attachMedia(video);
@@ -451,9 +506,9 @@ export function PlayerShell({
           // 覆盖播放开始后的场景：起播失败走 setError 遮罩；
           // 播放中失败走回调弹换源面板（父级未提供回调时同样 setError）
           const message = `${describeHlsError(data.type, data.details)}：${decision.reason}`;
-          if (playbackStartedRef.current) {
+          if (playbackStartedRef.current && propsRef.current.onRequestSwitchSource) {
             showHint(message);
-            propsRef.current.onRequestSwitchSource?.(decision.reason);
+            propsRef.current.onRequestSwitchSource(decision.reason);
           } else {
             setError(`视频加载失败，${message}，请尝试其他视频源`);
           }
@@ -532,20 +587,6 @@ export function PlayerShell({
       airplay: true,
       hotkey: false,
       theme: '#E50914',
-      plugins: [
-        artplayerPluginDanmuku({
-          danmuku: [],
-          speed: 5,
-          opacity: 0.9,
-          fontSize: 22,
-          color: '#FFFFFF',
-          mode: 0,
-          margin: [10, '20%'],
-          antiOverlap: true,
-          lockTime: 5,
-          theme: 'dark',
-        }),
-      ],
       lang: navigator.language.toLowerCase().startsWith('zh') ? 'zh-cn' : 'en',
       moreVideoAttr: { crossOrigin: 'anonymous', playsInline: true },
       // 上/下集放在播放键右侧：换集是看剧最高频的动作，不该让用户滚回页面下方找按钮
@@ -1050,10 +1091,25 @@ export function PlayerShell({
       )}
       {error && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/80">
-          <p className="text-danger text-sm">{error}</p>
-          <button className="btn-ghost text-xs" onClick={() => location.reload()}>
-            重新加载
-          </button>
+          <p className="text-danger text-sm px-4 text-center">{error}</p>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              className="btn-ghost text-xs !bg-white/10 !text-white !border-white/20"
+              onClick={() => loadEpisode(propsRef.current.url)}
+            >
+              重新加载
+            </button>
+            {propsRef.current.onRequestSwitchSource && (
+              <button
+                type="button"
+                className="btn-primary text-xs"
+                onClick={() => propsRef.current.onRequestSwitchSource?.('手动切换片源')}
+              >
+                切换资源
+              </button>
+            )}
+          </div>
         </div>
       )}
       {(hint || undoSkip) && (

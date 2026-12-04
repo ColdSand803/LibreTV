@@ -32,7 +32,8 @@ export function setLiveCache(key: string, value: unknown, ttlMs: number, sizeHin
   const now = Date.now();
   const bytes = Math.max(sizeHint ?? 0, 64 * 1024);
 
-  // 先清理已过期条目
+  // 先清理已过期条目与即将被覆写的同名 key（避免覆写时误把旧自身计入配额导致逐出无辜条目）
+  store.delete(key);
   for (const [k, v] of store) {
     if (now > v.expiresAt) store.delete(k);
   }

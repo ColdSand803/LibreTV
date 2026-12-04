@@ -143,7 +143,7 @@ export async function putCachedSegmentResilient(
     try {
       const cache = await store.open(VIDEO_CACHE_NAME);
       const headers = new Headers({ 'Content-Type': 'video/mp2t', 'Content-Length': String(bytes) });
-      await cache.put(key, new Response(buffer.slice(0), { headers }));
+      await cache.put(key, new Response(buffer, { headers }));
       await db.segmentMeta.put({
         key,
         episodeKey: opts.episodeKey,
@@ -164,58 +164,70 @@ export async function putCachedSegmentResilient(
   return put();
 }
 
+let enforceInFlight: Promise<number> | null = null;
+
 /**
- * 两轮 LRU 淘汰：
+ * 两轮 LRU 淘汰（单飞互斥 + 批量删除，消除 N+1 IndexedDB/Cache IPC 开销）：
  * ① 按剧集分组，组内按 lastAccess 升序淘汰到单集上限以内；
  * ② 全局按 lastAccess 升序淘汰到总量上限以内。
- * 返回删除的分片数。Cache 条目与元数据并行删除，孤儿元数据顺带清理。
+ * 返回删除的分片数。
  */
 export async function enforceQuota(settings?: CacheSettings): Promise<number> {
-  const conf = settings ?? loadCacheSettings();
-  const store = cacheStore();
-  if (!store) return 0;
+  if (enforceInFlight) return enforceInFlight;
+  enforceInFlight = (async () => {
+    const conf = settings ?? loadCacheSettings();
+    const store = cacheStore();
+    if (!store) return 0;
+    try {
+      const cache = await store.open(VIDEO_CACHE_NAME);
+      const metas = await db.segmentMeta.toArray();
+      if (metas.length === 0) return 0;
+
+      const evicted = new Set<string>();
+
+      // ① 单集上限
+      const byEpisode = new Map<string, typeof metas>();
+      for (const m of metas) {
+        const list = byEpisode.get(m.episodeKey) ?? [];
+        list.push(m);
+        byEpisode.set(m.episodeKey, list);
+      }
+      for (const list of byEpisode.values()) {
+        let bytes = list.reduce((sum, m) => sum + m.bytes, 0);
+        if (bytes <= conf.maxBytesPerEpisode) continue;
+        const sorted = [...list].sort((a, b) => a.lastAccess - b.lastAccess);
+        for (const m of sorted) {
+          if (bytes <= conf.maxBytesPerEpisode) break;
+          bytes -= m.bytes;
+          evicted.add(m.key);
+        }
+      }
+
+      // ② 全局上限（直接在内存中过滤第一轮存活项，无需二次全表查询）
+      const remaining = metas.filter((m) => !evicted.has(m.key));
+      let total = remaining.reduce((sum, m) => sum + m.bytes, 0);
+      if (total > conf.maxTotalBytes) {
+        remaining.sort((a, b) => a.lastAccess - b.lastAccess);
+        for (const m of remaining) {
+          if (total <= conf.maxTotalBytes) break;
+          total -= m.bytes;
+          evicted.add(m.key);
+        }
+      }
+
+      if (evicted.size === 0) return 0;
+      const keys = [...evicted];
+      await Promise.all(keys.map((k) => cache.delete(k)));
+      await db.segmentMeta.bulkDelete(keys);
+      return keys.length;
+    } catch {
+      return 0;
+    }
+  })();
   try {
-    const cache = await store.open(VIDEO_CACHE_NAME);
-    const metas = await db.segmentMeta.toArray();
-    let removed = 0;
-
-    const remove = async (key: string) => {
-      await cache.delete(key);
-      await db.segmentMeta.delete(key);
-      removed += 1;
-    };
-
-    // ① 单集上限
-    const byEpisode = new Map<string, typeof metas>();
-    for (const m of metas) {
-      const list = byEpisode.get(m.episodeKey) ?? [];
-      list.push(m);
-      byEpisode.set(m.episodeKey, list);
-    }
-    for (const list of byEpisode.values()) {
-      let bytes = list.reduce((sum, m) => sum + m.bytes, 0);
-      if (bytes <= conf.maxBytesPerEpisode) continue;
-      const sorted = [...list].sort((a, b) => a.lastAccess - b.lastAccess);
-      for (const m of sorted) {
-        if (bytes <= conf.maxBytesPerEpisode) break;
-        bytes -= m.bytes;
-        await remove(m.key);
-      }
-    }
-
-    // ② 全局上限
-    let total = (await db.segmentMeta.toArray()).reduce((sum, m) => sum + m.bytes, 0);
-    if (total > conf.maxTotalBytes) {
-      const sorted = (await db.segmentMeta.toArray()).sort((a, b) => a.lastAccess - b.lastAccess);
-      for (const m of sorted) {
-        if (total <= conf.maxTotalBytes) break;
-        total -= m.bytes;
-        await remove(m.key);
-      }
-    }
-    return removed;
-  } catch {
-    return 0;
+    return await enforceInFlight;
+  } finally {
+    enforceInFlight = null;
   }
 }
 
@@ -225,10 +237,10 @@ export async function touchMeta(key: string): Promise<void> {
   const now = Date.now();
   const last = touchTimers.get(key) ?? 0;
   if (now - last < META_FLUSH_DEBOUNCE_MS) return;
+  if (touchTimers.size > 2000) touchTimers.clear();
   touchTimers.set(key, now);
   try {
-    const meta = await db.segmentMeta.get(key);
-    if (meta) await db.segmentMeta.update(key, { lastAccess: now });
+    await db.segmentMeta.update(key, { lastAccess: now });
   } catch { /* 忽略 */ }
 }
 
